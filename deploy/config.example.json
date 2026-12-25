@@ -1,0 +1,24 @@
+{
+  "listen_addr": "127.0.0.1:43100",
+  "public_url": "https://mcp.example.com",
+  "db_path": "/var/lib/agy-muse-mcp/bridge.db",
+  "artifact_dir": "/var/lib/agy-muse-mcp/artifacts",
+  "signing_secret": "REPLACE_WITH_64_HEX_CHARS_OR_RUN_INIT",
+  "tokens": [],
+  "allowed_projects": {
+    "default": { "project_id": "" },
+    "none": { "project_id": "" }
+  },
+  "default_project_key": "default",
+  "max_concurrent_agy": 2,
+  "task_timeout_min": 10,
+  "max_hops": 3,
+  "max_artifact_bytes": 524288000,
+  "artifact_retention_days": 7,
+  "max_artifact_disk_bytes": 5368709120,
+  "daemon_url": "https://127.0.0.1:41999",
+  "daemon_ca_file": "/root/.config/antigravity/local_ca_bundle.pem",
+  "antigravity_home": "/root/.gemini/antigravity",
+  "allowed_upload_dirs": [],
+  "auto_archive_done": true
+}

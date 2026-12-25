@@ -1,0 +1,37 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: Check formatting
+        run: |
+          unfmt=$(gofmt -s -l cmd internal)
+          if [ -n "$unfmt" ]; then
+            echo "Unformatted files:"
+            echo "$unfmt"
+            exit 1
+          fi
+
+      - name: Go vet
+        run: go vet ./...
+
+      - name: Race tests
+        run: go test -race -count=1 ./...
+
+      - name: Cross-compile matrix
+        run: |
+          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -ldflags="-s -w" -o /tmp/agy-muse-mcp-linux-amd64 ./cmd/agy-muse-mcp
+          CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -ldflags="-s -w" -o /tmp/agy-muse-mcp-linux-arm64 ./cmd/agy-muse-mcp
+          CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -ldflags="-s -w" -o /tmp/agy-muse-mcp-windows-amd64.exe ./cmd/agy-muse-mcp

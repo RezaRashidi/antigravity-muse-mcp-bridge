@@ -1,0 +1,140 @@
+// Package store provides SQLite-backed task queue, message, artifact, upload, and audit persistence.
+package store
+
+import (
+	"encoding/json"
+	"time"
+)
+
+const (
+	StatusQueued     = "queued"
+	StatusRunning    = "running"
+	StatusNeedsInput = "needs_input"
+	StatusDone       = "done"
+	StatusFailed     = "failed"
+	StatusCanceled   = "canceled"
+)
+
+// AllowedMuseKinds lists the 9 task templates supported by Muse's worker.
+var AllowedMuseKinds = map[string]bool{
+	"generate_image": true,
+	"edit_image":     true,
+	"generate_video": true,
+	"text_to_speech": true,
+	"transcribe":     true,
+	"research":       true,
+	"code_task":      true,
+	"browser_task":   true,
+	"document_task":  true,
+}
+
+// AllowedAgyKinds lists the task templates supported by Antigravity on the server.
+var AllowedAgyKinds = map[string]bool{
+	"code_task":  true,
+	"research":   true,
+	"review":     true,
+	"media_task": true,
+	"general":    true,
+}
+
+// Task represents one async job exchanged between Muse and Antigravity.
+type Task struct {
+	ID                    string          `json:"task_id"`
+	ParentTaskID          string          `json:"parent_task_id,omitempty"`
+	RootTaskID            string          `json:"root_task_id,omitempty"`
+	HopCount              int             `json:"hop_count"`
+	IdempotencyKey        string          `json:"idempotency_key,omitempty"`
+	FromRole              string          `json:"from"`
+	ToRole                string          `json:"to"`
+	Kind                  string          `json:"kind"`
+	Status                string          `json:"status"`
+	Prompt                string          `json:"prompt"`
+	Params                json.RawMessage `json:"params,omitempty"`
+	ProjectKey            string          `json:"project_key,omitempty"`
+	GitBranch             string          `json:"git_branch,omitempty"`
+	Model                 string          `json:"model,omitempty"`
+	ArtifactIDs           []string        `json:"artifact_ids,omitempty"`
+	AgyConversationID     string          `json:"agy_conversation_id,omitempty"`
+	RequiresHumanApproval bool            `json:"requires_human_approval,omitempty"`
+	HumanApproved         *bool           `json:"human_approved,omitempty"`
+	Question              string          `json:"question,omitempty"`
+	ClaimedBy             string          `json:"claimed_by,omitempty"`
+	LeaseExpiresAt        int64           `json:"lease_expires_at,omitempty"`
+	Summary               string          `json:"summary,omitempty"`
+	ResultArtifactIDs     []string        `json:"result_artifact_ids,omitempty"`
+	ResultMetadata        json.RawMessage `json:"result_metadata,omitempty"`
+	ErrorMsg              string          `json:"error,omitempty"`
+	CreatedAt             string          `json:"created_at"`
+	UpdatedAt             string          `json:"updated_at"`
+}
+
+// TaskMessage is a follow-up message or progress note attached to a task.
+type TaskMessage struct {
+	ID          int64    `json:"id"`
+	TaskID      string   `json:"task_id"`
+	FromRole    string   `json:"from"`
+	Body        string   `json:"body"`
+	ArtifactIDs []string `json:"artifact_ids,omitempty"`
+	CreatedAt   string   `json:"created_at"`
+}
+
+// Artifact stores metadata for an uploaded or generated media/document file.
+type Artifact struct {
+	ID        string `json:"artifact_id"`
+	OwnerRole string `json:"owner_role"`
+	TaskID    string `json:"task_id,omitempty"`
+	Filename  string `json:"filename"`
+	MimeType  string `json:"mime_type"`
+	SizeBytes int64  `json:"size_bytes"`
+	SHA256    string `json:"sha256"`
+	DiskPath  string `json:"-"`
+	CreatedAt string `json:"created_at"`
+}
+
+// UploadSession tracks an in-progress resumable chunked upload.
+type UploadSession struct {
+	ID             string `json:"upload_id"`
+	OwnerRole      string `json:"owner_role"`
+	TaskID         string `json:"task_id,omitempty"`
+	Filename       string `json:"filename"`
+	MimeType       string `json:"mime_type"`
+	TotalSize      int64  `json:"total_size"`
+	ReceivedBytes  int64  `json:"received_bytes"`
+	ExpectedSHA256 string `json:"expected_sha256,omitempty"`
+	TempPath       string `json:"-"`
+	CreatedAt      string `json:"created_at"`
+	UpdatedAt      string `json:"updated_at"`
+}
+
+// AuditEntry records a security-relevant operation.
+type AuditEntry struct {
+	ID        int64  `json:"id"`
+	ActorRole string `json:"actor_role"`
+	ActorID   string `json:"actor_id"`
+	RemoteIP  string `json:"remote_ip"`
+	Action    string `json:"action"`
+	TaskID    string `json:"task_id,omitempty"`
+	Status    string `json:"status"`
+	Detail    string `json:"detail,omitempty"`
+	CreatedAt string `json:"created_at"`
+}
+
+// CreateTaskInput holds validated fields for creating a new task.
+type CreateTaskInput struct {
+	ParentTaskID   string
+	IdempotencyKey string
+	FromRole       string
+	ToRole         string
+	Kind           string
+	Prompt         string
+	Params         json.RawMessage
+	ProjectKey     string
+	GitBranch      string
+	Model          string
+	ArtifactIDs    []string
+	MaxHops        int
+}
+
+func nowRFC3339() string {
+	return time.Now().UTC().Format(time.RFC3339)
+}
