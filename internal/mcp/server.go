@@ -171,7 +171,7 @@ func (s *Server) handleInitialize(w http.ResponseWriter, p auth.Principal, req r
 		},
 		"serverInfo": map[string]any{
 			"name":    "agy-muse-mcp",
-			"version": "1.0.7",
+			"version": config.Version,
 		},
 		"instructions": s.buildInstructions(p.Role),
 	})

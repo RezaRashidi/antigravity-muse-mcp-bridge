@@ -13,6 +13,9 @@ import (
 	"time"
 )
 
+// Version is embedded at build time via -ldflags "-X agy-muse-mcp/internal/config.Version=...".
+var Version = "dev"
+
 const (
 	RoleMuse        = "muse"
 	RoleAntigravity = "antigravity"

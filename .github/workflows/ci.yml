@@ -1,8 +1,6 @@
 name: CI
 
 on:
-  push:
-    branches: [main]
   pull_request:
 
 jobs:
@@ -27,11 +25,9 @@ jobs:
       - name: Go vet
         run: go vet ./...
 
+      - name: Check non-test Go file line limit (<=500)
+        run: |
+          awk 'FNR==1{c=0} {c++} ENDFILE{if(c>500) {print FILENAME ": " c " lines"; err=1}} END{exit err}' $(find cmd internal -name '*.go' ! -name '*_test.go')
+
       - name: Race tests
         run: go test -race -count=1 ./...
-
-      - name: Cross-compile matrix
-        run: |
-          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -ldflags="-s -w" -o /tmp/agy-muse-mcp-linux-amd64 ./cmd/agy-muse-mcp
-          CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -ldflags="-s -w" -o /tmp/agy-muse-mcp-linux-arm64 ./cmd/agy-muse-mcp
-          CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -ldflags="-s -w" -o /tmp/agy-muse-mcp-windows-amd64.exe ./cmd/agy-muse-mcp

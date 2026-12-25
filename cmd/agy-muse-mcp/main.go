@@ -43,6 +43,8 @@ func main() {
 		err = cmdApprove(args)
 	case "audit":
 		err = cmdAudit(args)
+	case "version", "-v", "--version":
+		fmt.Printf("agy-muse-mcp %s\n", config.Version)
 	default:
 		usage()
 		os.Exit(1)
@@ -53,7 +55,7 @@ func main() {
 }
 
 func usage() {
-	fmt.Println("Usage: agy-muse-mcp <serve|init|token|approve|audit> [flags]")
+	fmt.Println("Usage: agy-muse-mcp <serve|init|token|approve|audit|version> [flags]")
 }
 
 func cmdServe(args []string) error {

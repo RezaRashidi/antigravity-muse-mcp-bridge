@@ -6,7 +6,8 @@
 
 A lightweight, zero-CGo Go **Streamable HTTP MCP** bridge that connects **Google Antigravity** and **Muse (`muse.ai`)** for two-way asynchronous delegation, resumable media transfer, and human-in-the-loop approvals.
 
-[![CI](https://github.com/RezaRashidi/antigravity-muse-mcp-bridge/actions/workflows/ci.yml/badge.svg)](https://github.com/RezaRashidi/antigravity-muse-mcp-bridge/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/RezaRashidi/antigravity-muse-mcp-bridge?label=Release&color=2563EB)](https://github.com/RezaRashidi/antigravity-muse-mcp-bridge/releases/latest)
+[![CI](https://github.com/RezaRashidi/antigravity-muse-mcp-bridge/actions/workflows/release.yml/badge.svg)](https://github.com/RezaRashidi/antigravity-muse-mcp-bridge/actions/workflows/release.yml)
 [![Go](https://img.shields.io/badge/Go-1.24%2B-00ADD8?logo=go&logoColor=white)](https://go.dev/)
 [![MCP](https://img.shields.io/badge/MCP-Streamable%20HTTP-111827)](https://modelcontextprotocol.io/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-22C55E.svg)](./LICENSE)
@@ -61,15 +62,31 @@ flowchart LR
 
 ## 🚀 Quick Start
 
-### 1. Build (Zero CGo, Go 1.24+)
+### 1. Install from GitHub Releases (Recommended)
+
+Downloads the latest prebuilt binary (`linux/amd64`, `linux/arm64`, `darwin/arm64`), verifies its **SHA-256 checksum** against `checksums.txt`, and installs to `/usr/local/bin/agy-muse-mcp`:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/RezaRashidi/antigravity-muse-mcp-bridge/main/scripts/install.sh | sudo sh
+```
+
+To pin a specific release version or download manually (including Windows `.exe`), see **[GitHub Releases](https://github.com/RezaRashidi/antigravity-muse-mcp-bridge/releases/latest)**:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/RezaRashidi/antigravity-muse-mcp-bridge/main/scripts/install.sh | sudo VERSION=v1.0.8 sh
+```
+
+<details>
+<summary>Or build from source (Zero CGo, Go 1.24+)</summary>
 
 ```bash
 git clone https://github.com/RezaRashidi/antigravity-muse-mcp-bridge.git
 cd antigravity-muse-mcp-bridge
-
 CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -ldflags="-s -w" -o agy-muse-mcp ./cmd/agy-muse-mcp
 sudo install -m 755 agy-muse-mcp /usr/local/bin/agy-muse-mcp
 ```
+
+</details>
 
 ### 2. Initialize Config & Role-Scoped Tokens
 
@@ -158,6 +175,9 @@ Full threat-model notes: [`SECURITY.md`](./SECURITY.md).
 ## 🎛 Operator CLI & Artifact API
 
 ```bash
+# Check installed version
+agy-muse-mcp version
+
 # Token lifecycle
 agy-muse-mcp token list
 agy-muse-mcp token create --role muse --label muse-v2
