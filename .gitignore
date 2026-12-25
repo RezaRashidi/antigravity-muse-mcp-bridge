@@ -11,7 +11,7 @@ config.json
 *.db-wal
 *.db-shm
 *.sqlite*
-artifacts/
+/artifacts/
 *-tokens.txt
 *.token
 .env
