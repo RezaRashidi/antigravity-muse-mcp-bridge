@@ -177,4 +177,12 @@ func TestClaimExcludingAndAsyncAuditFlush(t *testing.T) {
 	if msgs, hasMore, err := st.ListMessagesPaged(claimedUrg.ID, 1, 0); err != nil || len(msgs) != 1 || !hasMore {
 		t.Fatalf("expected len=1 hasMore=true, got len=%d hasMore=%v err=%v", len(msgs), hasMore, err)
 	}
+
+	// Explicit PriorityLow (0) vs PriorityNormal (1) with same idempotency_key must conflict.
+	if _, _, err := st.CreateTask(CreateTaskInput{FromRole: config.RoleMuse, ToRole: config.RoleAntigravity, Kind: "general", Priority: PriorityLow, PrioritySet: true, Prompt: "p", IdempotencyKey: "prio-low-1"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := st.CreateTask(CreateTaskInput{FromRole: config.RoleMuse, ToRole: config.RoleAntigravity, Kind: "general", Priority: PriorityNormal, PrioritySet: true, Prompt: "p", IdempotencyKey: "prio-low-1"}); err != ErrIdempotencyConflict {
+		t.Fatalf("PriorityLow vs PriorityNormal with same idempotency_key must return ErrIdempotencyConflict, got %v", err)
+	}
 }

@@ -114,22 +114,29 @@ func (s *Store) RequestInput(taskID, actorRole, question string, requiresHuman b
 
 // ApproveHumanTask atomically allows admin to approve or deny a human-gated needs_input task.
 func (s *Store) ApproveHumanTask(taskID string, approved bool, note string) (*Task, error) {
+	t, _, err := s.ApproveHumanTaskWithPrevConv(taskID, approved, note)
+	return t, err
+}
+
+// ApproveHumanTaskWithPrevConv approves or denies a human-gated needs_input task and returns any prior agy_conversation_id.
+func (s *Store) ApproveHumanTaskWithPrevConv(taskID string, approved bool, note string) (*Task, string, error) {
 	tx, err := s.wdb.Begin()
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
 	defer func() { _ = tx.Rollback() }()
 
 	t, err := scanTask(tx.QueryRow(taskSelectSQL+` WHERE id=?`, taskID))
 	if errors.Is(err, sql.ErrNoRows) {
-		return nil, ErrNotFound
+		return nil, "", ErrNotFound
 	}
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
 	if t.Status != StatusNeedsInput {
-		return nil, ErrInvalidTransition
+		return nil, "", ErrInvalidTransition
 	}
+	prevConvID := t.AgyConversationID
 	appVal := 0
 	nextStatus := StatusCanceled
 	errMsg := "denied by human operator"
@@ -142,25 +149,26 @@ func (s *Store) ApproveHumanTask(taskID string, approved bool, note string) (*Ta
 	res, err := tx.Exec(`UPDATE tasks SET status=?, human_approved=?, error_msg=?, lease_expires_at=0, agy_conversation_id='', updated_at=? WHERE id=? AND status=?`,
 		nextStatus, appVal, errMsg, now, taskID, StatusNeedsInput)
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
 	if aff, _ := res.RowsAffected(); aff == 0 {
-		return nil, ErrInvalidTransition
+		return nil, "", ErrInvalidTransition
 	}
 	if strings.TrimSpace(note) != "" {
 		if _, err := tx.Exec(`INSERT INTO task_messages (task_id, from_role, body, artifact_ids_json, created_at) VALUES (?, ?, ?, '[]', ?)`,
 			taskID, config.RoleAdmin, strings.TrimSpace(note), now); err != nil {
-			return nil, err
+			return nil, "", err
 		}
 	}
 	if err := tx.Commit(); err != nil {
-		return nil, err
+		return nil, "", err
 	}
 	if approved {
 		s.Notify(t.ToRole)
 	}
 	s.Notify("task:" + taskID)
-	return s.GetTask(taskID)
+	updated, err := s.GetTask(taskID)
+	return updated, prevConvID, err
 }
 
 // DeliverResultIfRunning atomically finalizes a task ONLY if it is still in StatusRunning and matches runGen,

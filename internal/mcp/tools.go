@@ -133,6 +133,7 @@ func (s *Server) toolCreateTask(ctx context.Context, req *sdkmcp.CallToolRequest
 		ToRole:         toRole,
 		Kind:           in.Kind,
 		Priority:       prio,
+		PrioritySet:    in.Priority != "",
 		DeadlineAt:     in.DeadlineAt,
 		Prompt:         in.Prompt,
 		Params:         in.Params,

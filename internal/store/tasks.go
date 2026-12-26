@@ -32,12 +32,17 @@ func computeIdempHash(in CreateTaskInput, paramsStr string) string {
 	canonParams := canonicalJSONString(paramsStr)
 	arts := nonNilSlice(in.ArtifactIDs)
 	artJSON, _ := json.Marshal(arts)
-	// Preserve exact hash format for default priority + empty deadline so pre-v1.0.19 idempotency keys never break on upgrade.
+	// Preserve exact hash format for default priority + empty deadline so pre-v1.0.19 idempotency keys never break on upgrade,
+	// while still distinguishing explicit priority="low" (0) from default "normal" (1).
 	base := in.ToRole + "\x00" + in.Kind + "\x00" + in.ProjectKey + "\x00" +
 		in.GitBranch + "\x00" + in.Model + "\x00" + in.ParentTaskID + "\x00" +
 		in.Prompt + "\x00" + canonParams + "\x00" + string(artJSON)
-	if (in.Priority != 0 && in.Priority != PriorityNormal) || in.DeadlineAt != "" {
-		base += fmt.Sprintf("\x00%d\x00%s", in.Priority, in.DeadlineAt)
+	effPrio := in.Priority
+	if !in.PrioritySet && effPrio == 0 {
+		effPrio = PriorityNormal
+	}
+	if effPrio != PriorityNormal || in.DeadlineAt != "" {
+		base += fmt.Sprintf("\x00%d\x00%s", effPrio, in.DeadlineAt)
 	}
 	_, _ = h.Write([]byte(base))
 	return hex.EncodeToString(h.Sum(nil))
@@ -113,7 +118,7 @@ func (s *Store) CreateTask(in CreateTaskInput) (*Task, bool, error) {
 	}
 
 	prio := in.Priority
-	if prio < PriorityLow || prio > PriorityUrgent {
+	if (!in.PrioritySet && prio == 0) || prio < PriorityLow || prio > PriorityUrgent {
 		prio = PriorityNormal
 	}
 	id := "tsk_" + config.RandomHex(10)
@@ -276,9 +281,21 @@ func (s *Store) claimQueuedInternal(toRole, workerID string, leaseSec int, exclu
 	defer func() { _ = tx.Rollback() }()
 
 	now := nowRFC3339()
-	// Enforce deadline_at: expire any overdue queued tasks before claiming.
-	_, _ = tx.Exec(`UPDATE tasks SET status=?, summary='task missed deadline before execution', error_msg='deadline_exceeded', updated_at=? WHERE to_role=? AND status=? AND deadline_at != '' AND deadline_at < ?`,
-		StatusFailed, now, toRole, StatusQueued, now)
+	// Enforce deadline_at: expire any overdue queued tasks before claiming and notify waiters after commit.
+	var expiredIDs []string
+	if eRows, eErr := tx.Query(`SELECT id FROM tasks WHERE to_role=? AND status=? AND deadline_at != '' AND deadline_at < ?`, toRole, StatusQueued, now); eErr == nil {
+		for eRows.Next() {
+			var eid string
+			if eRows.Scan(&eid) == nil {
+				expiredIDs = append(expiredIDs, eid)
+			}
+		}
+		_ = eRows.Close()
+	}
+	if len(expiredIDs) > 0 {
+		_, _ = tx.Exec(`UPDATE tasks SET status=?, summary='task missed deadline before execution', error_msg='deadline_exceeded', updated_at=? WHERE to_role=? AND status=? AND deadline_at != '' AND deadline_at < ?`,
+			StatusFailed, now, toRole, StatusQueued, now)
+	}
 	if reclaimExpired {
 		if _, err := tx.Exec(`UPDATE tasks SET status=?, claimed_by='', lease_expires_at=0, agy_conversation_id='', updated_at=? WHERE to_role=? AND status=? AND lease_expires_at > 0 AND lease_expires_at <= ?`,
 			StatusQueued, now, toRole, StatusRunning, nowUnix); err != nil {
@@ -306,6 +323,9 @@ func (s *Store) claimQueuedInternal(toRole, workerID string, leaseSec int, exclu
 	err = tx.QueryRow(query, args...).Scan(&id)
 	if errors.Is(err, sql.ErrNoRows) {
 		_ = tx.Commit()
+		for _, eid := range expiredIDs {
+			s.Notify("task:" + eid)
+		}
 		return nil, nil
 	}
 	if err != nil {
@@ -326,6 +346,9 @@ func (s *Store) claimQueuedInternal(toRole, workerID string, leaseSec int, exclu
 	}
 	if err := tx.Commit(); err != nil {
 		return nil, err
+	}
+	for _, eid := range expiredIDs {
+		s.Notify("task:" + eid)
 	}
 	return t, nil
 }

@@ -387,9 +387,14 @@ func cmdApprove(args []string) error {
 		return err
 	}
 	defer st.Close()
-	t, err := st.ApproveHumanTask(*taskID, *allow, *note)
+	t, prevConvID, err := st.ApproveHumanTaskWithPrevConv(*taskID, *allow, *note)
 	if err != nil {
 		return err
+	}
+	if !*allow && prevConvID != "" {
+		cCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		_ = agy.NewBridge(cfg, st, nil, nil).CancelConversation(cCtx, prevConvID)
+		cancel()
 	}
 	fmt.Printf("task=%s status=%s\n", t.ID, t.Status)
 	return nil

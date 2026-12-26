@@ -211,6 +211,7 @@ type CreateTaskInput struct {
 	ToRole         string
 	Kind           string
 	Priority       int
+	PrioritySet    bool
 	DeadlineAt     string
 	Prompt         string
 	Params         json.RawMessage
