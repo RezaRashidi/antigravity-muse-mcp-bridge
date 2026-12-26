@@ -132,7 +132,14 @@ func TestHumanApprovalCannotBeBypassedByDeliverResult(t *testing.T) {
 func TestPersistedSessionRevocationSurvivesRestart(t *testing.T) {
 	h := newTestHarness(t)
 
-	resp, _ := h.callMCP(t, h.museToken, "", "", map[string]any{"jsonrpc": "2.0", "id": 1, "method": "initialize"})
+	badInit, _ := h.callMCP(t, h.museToken, "", "", map[string]any{"jsonrpc": "2.0", "id": 1, "method": "initialize"})
+	if badInit.Header.Get("Mcp-Session-Id") != "" {
+		t.Fatal("rejected initialize must NOT emit Mcp-Session-Id")
+	}
+	resp, _ := h.callMCP(t, h.museToken, "", "", map[string]any{
+		"jsonrpc": "2.0", "id": 1, "method": "initialize",
+		"params": map[string]any{"protocolVersion": "2025-11-25"},
+	})
 	sid := resp.Header.Get("Mcp-Session-Id")
 	if sid == "" {
 		t.Fatal("missing Mcp-Session-Id")

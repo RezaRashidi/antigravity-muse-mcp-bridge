@@ -28,9 +28,10 @@ func TestHostCheckAndAuthFailIsolationAndTaskTokens(t *testing.T) {
 		t.Fatal("CheckOrigin must allow PublicURL Host header")
 	}
 	loopHost := httptest.NewRequest(http.MethodGet, "/healthz", nil)
+	loopHost.RemoteAddr = "127.0.0.1:54321"
 	loopHost.Host = "127.0.0.1:43100"
 	if !g.CheckHost(loopHost) {
-		t.Fatal("CheckHost must allow loopback Host header")
+		t.Fatal("CheckHost must allow unproxied loopback Host header")
 	}
 
 	// 2. Normal IP flood (5000 distinct IPs) MUST NOT evict an attacker's auth-fail lockout.
