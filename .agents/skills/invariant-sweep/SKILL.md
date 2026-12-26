@@ -40,6 +40,7 @@ Whenever introducing or modifying a cross-cutting mechanism, audit the full matr
 | `inFlightBytes` / quotas | Reserve + release on every upload/save path; include `inFlightBytes` in both `checkFreeDiskLocked` AND `MaxArtifactDiskBytes` checks (including `CreateUploadAtomic`). |
 | `reqSem` concurrency cap | Release before any long-poll or slow I/O tool (`wait_for_task`, `wait_task_result`, `agy_generate_image`, `upload_artifact`) and release request body buffers as soon as decoded. |
 | `CREDENTIALS_DIRECTORY` / hot-reload | Never write loaded credentials back to `config.json` (`LoadRaw` for CLI mutations); validate both current and previous signing secrets on startup and reload; only rebuild TLS clients when CA file stamp changes. |
+| SQLite schema migrations (`schema.go`) | NEVER place `CREATE INDEX` referencing a newly added column inside the initial `ddl` block (it executes before `ensureColumn` on existing DBs and crashes startup with `no such column`). Place the index strictly inside its `if schemaVer < N` block and add an upgrade-from-previous-version regression test. |
 
 ## 4. Final Pre-Push Verification
 

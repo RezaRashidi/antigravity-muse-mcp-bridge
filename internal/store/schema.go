@@ -84,7 +84,6 @@ CREATE INDEX IF NOT EXISTS idx_tasks_to_status ON tasks(to_role, status, created
 CREATE INDEX IF NOT EXISTS idx_tasks_to_created ON tasks(to_role, created_at);
 CREATE INDEX IF NOT EXISTS idx_tasks_from_created ON tasks(from_role, created_at);
 CREATE INDEX IF NOT EXISTS idx_tasks_status_created ON tasks(status, created_at);
-CREATE INDEX IF NOT EXISTS idx_tasks_archived ON tasks(archived_at, status, updated_at);
 CREATE INDEX IF NOT EXISTS idx_tasks_lease ON tasks(to_role, status, lease_expires_at);
 CREATE UNIQUE INDEX IF NOT EXISTS idx_tasks_idemp ON tasks(from_role, idempotency_key) WHERE idempotency_key != '';
 

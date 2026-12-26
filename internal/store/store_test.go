@@ -442,3 +442,38 @@ func TestTaskAutoArchiveAndFilters(t *testing.T) {
 		t.Fatalf("expected 4 topics when includeArchived=true, got %d err=%v", len(allTopics), err)
 	}
 }
+
+func TestSchemaV6ToV7Upgrade(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "legacy_v6.db")
+	st, err := Open(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Simulate an existing v6 database before archived_at existed: drop index & column and rewind user_version to 6.
+	if _, err := st.wdb.Exec(`DROP INDEX IF EXISTS idx_tasks_archived`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.wdb.Exec(`ALTER TABLE tasks DROP COLUMN archived_at`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.wdb.Exec(`PRAGMA user_version = 6`); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	// Re-opening via store.Open MUST cleanly migrate v6 -> v7 without "no such column: archived_at".
+	upgraded, err := Open(dbPath)
+	if err != nil {
+		t.Fatalf("v6 -> v7 upgrade failed: %v", err)
+	}
+	defer upgraded.Close()
+	var ver int
+	if err := upgraded.rdb.QueryRow(`PRAGMA user_version`).Scan(&ver); err != nil || ver != 7 {
+		t.Fatalf("expected PRAGMA user_version=7 after upgrade, got %d err=%v", ver, err)
+	}
+	if _, err := upgraded.ListTasksSummaryFilteredWithArchived(config.RoleMuse, "all", "", "", "", 10, false); err != nil {
+		t.Fatalf("querying upgraded v7 tasks table failed: %v", err)
+	}
+}
