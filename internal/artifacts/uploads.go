@@ -2,6 +2,7 @@ package artifacts
 
 import (
 	"crypto/sha256"
+	"encoding"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -12,6 +13,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"time"
 
 	"agy-muse-mcp/internal/auth"
 	"agy-muse-mcp/internal/config"
@@ -27,8 +29,8 @@ func (m *Manager) handleUploadInit(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"error": "POST required"})
 		return
 	}
-	ip := auth.ClientIP(r)
-	if !m.guard.AllowIPRate(ip, "artifact_ip", 60, 180) {
+	ip := m.guard.ClientIP(r)
+	if !m.guard.AllowIPRate(ip, "artifact_upload_ip", 60, 180) {
 		writeJSON(w, http.StatusTooManyRequests, map[string]any{"error": "rate limit exceeded"})
 		return
 	}
@@ -48,8 +50,14 @@ func (m *Manager) handleUploadInit(w http.ResponseWriter, r *http.Request) {
 		ExpectedSHA256 string `json:"sha256"`
 		TaskID         string `json:"task_id"`
 	}
-	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 16*1024)).Decode(&in); err != nil {
+	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, 16*1024))
+	if err := dec.Decode(&in); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid JSON"})
+		return
+	}
+	var extra any
+	if err := dec.Decode(&extra); err != io.EOF {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "unexpected trailing JSON data"})
 		return
 	}
 	normMIME, _, okMIME := normalizeAllowedMIME(in.MimeType, nil)
@@ -61,20 +69,12 @@ func (m *Manager) handleUploadInit(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": fmt.Sprintf("total_size must be 1..%d bytes", m.cfg.MaxArtifactBytes)})
 		return
 	}
-	if active, err := m.store.CountActiveUploads(p.Role); err == nil && active >= maxActiveUploadsRole {
-		writeJSON(w, http.StatusTooManyRequests, map[string]any{"error": "too many concurrent active upload sessions"})
-		return
-	}
-	if err := m.checkDiskQuota(in.TotalSize); err != nil {
-		writeJSON(w, http.StatusInsufficientStorage, map[string]any{"error": err.Error()})
+	if err := m.ValidateTaskForRole(in.TaskID, p.Role); err != nil {
+		writeJSON(w, http.StatusForbidden, map[string]any{"error": err.Error()})
 		return
 	}
 	id := "upl_" + config.RandomHex(10)
 	tmpPath := filepath.Join(m.cfg.ArtifactDir, "tmp", id+".part")
-	if err := os.WriteFile(tmpPath, nil, 0o600); err != nil {
-		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "failed to create temp file"})
-		return
-	}
 	u := store.UploadSession{
 		ID:             id,
 		OwnerRole:      p.Role,
@@ -85,11 +85,24 @@ func (m *Manager) handleUploadInit(w http.ResponseWriter, r *http.Request) {
 		ExpectedSHA256: strings.ToLower(strings.TrimSpace(in.ExpectedSHA256)),
 		TempPath:       tmpPath,
 	}
-	if err := m.store.CreateUpload(u); err != nil {
-		_ = os.Remove(tmpPath)
-		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "failed to create upload session"})
+	if err := m.store.CreateUploadAtomic(u, maxActiveUploadsRole, m.cfg.MaxArtifactDiskBytes); err != nil {
+		switch {
+		case errors.Is(err, store.ErrTooManyUploads):
+			writeJSON(w, http.StatusTooManyRequests, map[string]any{"error": err.Error()})
+		case errors.Is(err, store.ErrQuotaExceeded):
+			writeJSON(w, http.StatusInsufficientStorage, map[string]any{"error": err.Error()})
+		default:
+			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "failed to create upload session"})
+		}
 		return
 	}
+	f, err := os.OpenFile(tmpPath, os.O_CREATE|os.O_WRONLY|os.O_EXCL, 0o600)
+	if err != nil {
+		_ = m.store.DeleteUpload(id)
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "failed to create temp file"})
+		return
+	}
+	_ = f.Close()
 	writeJSON(w, http.StatusCreated, map[string]any{
 		"upload_id":  id,
 		"chunk_size": defaultChunkSize,
@@ -102,8 +115,8 @@ func (m *Manager) handleUploadByID(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusForbidden, map[string]any{"error": "forbidden origin"})
 		return
 	}
-	ip := auth.ClientIP(r)
-	if !m.guard.AllowIPRate(ip, "artifact_ip", 90, 240) {
+	ip := m.guard.ClientIP(r)
+	if !m.guard.AllowIPRate(ip, "artifact_chunk_ip", 90, 240) {
 		writeJSON(w, http.StatusTooManyRequests, map[string]any{"error": "rate limit exceeded"})
 		return
 	}
@@ -175,9 +188,35 @@ func (m *Manager) handleUploadByID(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "seek failed"})
 		return
 	}
-	n, err := io.Copy(f, io.LimitReader(r.Body, limit+1))
+
+	// Maintain incremental SHA-256 hash state across chunks so /complete runs in O(1).
+	h := sha256.New()
+	canIncremental := offset == 0
+	if offset > 0 && len(u.SHAState) > 0 {
+		if bu, ok := h.(encoding.BinaryUnmarshaler); ok && bu.UnmarshalBinary(u.SHAState) == nil {
+			canIncremental = true
+		}
+	}
+
+	var sniff *limitedCollector
+	writers := []io.Writer{f}
+	if canIncremental {
+		writers = append(writers, h)
+	}
+	if offset == 0 {
+		sniff = &limitedCollector{max: sniffWindow}
+		writers = append(writers, sniff)
+	}
+
+	body := http.MaxBytesReader(w, r.Body, limit+1)
+	n, err := io.Copy(io.MultiWriter(writers...), body)
 	if err != nil {
 		_ = f.Truncate(offset)
+		var maxErr *http.MaxBytesError
+		if errors.As(err, &maxErr) {
+			writeJSON(w, http.StatusRequestEntityTooLarge, map[string]any{"error": "chunk exceeds allowed chunk/total size"})
+			return
+		}
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "chunk read failed"})
 		return
 	}
@@ -191,7 +230,27 @@ func (m *Manager) handleUploadByID(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	newOff := offset + n
-	if err := m.store.UpdateUploadOffset(u.ID, newOff); err != nil {
+
+	// Fail fast on chunk 0 once we have either the full sniff window or the entire file.
+	if offset == 0 && sniff != nil && (len(sniff.buf) >= sniffWindow || newOff == u.TotalSize) {
+		if _, _, okMIME := normalizeAllowedMIME(u.MimeType, sniff.buf); !okMIME {
+			_ = f.Close()
+			_ = os.Remove(u.TempPath)
+			_ = m.store.DeleteUpload(u.ID)
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "content failed MIME validation"})
+			return
+		}
+	}
+
+	var shaState []byte
+	if canIncremental {
+		if bm, ok := h.(encoding.BinaryMarshaler); ok {
+			if state, mErr := bm.MarshalBinary(); mErr == nil {
+				shaState = state
+			}
+		}
+	}
+	if err := m.store.UpdateUploadProgress(u.ID, newOff, shaState); err != nil {
 		_ = f.Truncate(offset)
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "failed to update upload offset"})
 		return
@@ -221,9 +280,18 @@ func (m *Manager) handleUploadComplete(w http.ResponseWriter, r *http.Request, p
 		writeJSON(w, http.StatusConflict, map[string]any{"error": "incomplete upload", "received": u.ReceivedBytes, "total_size": u.TotalSize})
 		return
 	}
+	rc := http.NewResponseController(w)
+	_ = rc.SetWriteDeadline(time.Now().Add(5 * time.Minute))
+
 	f, err := os.Open(u.TempPath)
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "temp missing"})
+		return
+	}
+	st, err := f.Stat()
+	if err != nil || !st.Mode().IsRegular() || st.Size() != u.TotalSize {
+		_ = f.Close()
+		writeJSON(w, http.StatusConflict, map[string]any{"error": "upload file size mismatch"})
 		return
 	}
 	headBuf := make([]byte, sniffWindow)
@@ -233,19 +301,32 @@ func (m *Manager) handleUploadComplete(w http.ResponseWriter, r *http.Request, p
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "read failed"})
 		return
 	}
-	if _, err := f.Seek(0, io.SeekStart); err != nil {
-		_ = f.Close()
-		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "seek failed"})
-		return
+
+	var actualSHA string
+	if len(u.SHAState) > 0 {
+		h := sha256.New()
+		if bu, ok := h.(encoding.BinaryUnmarshaler); ok && bu.UnmarshalBinary(u.SHAState) == nil {
+			actualSHA = hex.EncodeToString(h.Sum(nil))
+		}
 	}
-	h := sha256.New()
-	_, copyErr := io.Copy(h, f)
+	if actualSHA == "" {
+		// Fallback for uploads started before incremental SHA state existed.
+		if _, err := f.Seek(0, io.SeekStart); err != nil {
+			_ = f.Close()
+			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "seek failed"})
+			return
+		}
+		h := sha256.New()
+		written, copyErr := io.Copy(h, f)
+		if copyErr != nil || written != u.TotalSize {
+			_ = f.Close()
+			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "hash failed"})
+			return
+		}
+		actualSHA = hex.EncodeToString(h.Sum(nil))
+	}
 	_ = f.Close()
-	if copyErr != nil {
-		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "hash failed"})
-		return
-	}
-	actualSHA := hex.EncodeToString(h.Sum(nil))
+
 	if u.ExpectedSHA256 != "" && !strings.EqualFold(actualSHA, u.ExpectedSHA256) {
 		_ = os.Remove(u.TempPath)
 		_ = m.store.DeleteUpload(u.ID)
@@ -265,6 +346,10 @@ func (m *Manager) handleUploadComplete(w http.ResponseWriter, r *http.Request, p
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "finalize failed"})
 		return
 	}
+	// Refresh mtime on finalized file so the orphan reaper never mistakes a long upload for an old orphan.
+	now := time.Now()
+	_ = os.Chtimes(finalPath, now, now)
+
 	art := store.Artifact{
 		ID:        artID,
 		OwnerRole: u.OwnerRole,
@@ -275,14 +360,17 @@ func (m *Manager) handleUploadComplete(w http.ResponseWriter, r *http.Request, p
 		SHA256:    actualSHA,
 		DiskPath:  finalPath,
 	}
-	if err := m.store.SaveArtifact(art); err != nil {
+	if err := m.store.SaveArtifactAtomic(art, m.cfg.MaxArtifactDiskBytes, u.ID); err != nil {
 		_ = os.Remove(finalPath)
 		_ = m.store.DeleteUpload(u.ID)
+		if errors.Is(err, store.ErrQuotaExceeded) {
+			writeJSON(w, http.StatusInsufficientStorage, map[string]any{"error": err.Error()})
+			return
+		}
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "failed to persist artifact"})
 		return
 	}
-	_ = m.store.DeleteUpload(u.ID)
 	view := m.View(&art, p.Role)
-	m.store.LogAudit(p.Role, p.TokenID, auth.ClientIP(r), "artifact_complete", u.TaskID, "ok", artID)
+	m.store.LogAudit(p.Role, p.TokenID, m.guard.ClientIP(r), "artifact_complete", u.TaskID, "ok", artID)
 	writeJSON(w, http.StatusCreated, view)
 }

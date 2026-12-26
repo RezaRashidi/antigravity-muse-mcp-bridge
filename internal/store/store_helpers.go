@@ -4,8 +4,8 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"strings"
-	"time"
 
 	"agy-muse-mcp/internal/config"
 )
@@ -60,14 +60,54 @@ func nonNilSlice(s []string) []string {
 	return s
 }
 
+func insertTaskArtifacts(tx *sql.Tx, taskID string, ids []string) error {
+	for _, id := range ids {
+		id = strings.TrimSpace(id)
+		if id == "" {
+			continue
+		}
+		if _, err := tx.Exec(`INSERT OR IGNORE INTO task_artifacts (artifact_id, task_id) VALUES (?, ?)`, id, taskID); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // SaveArtifact persists a completed artifact record.
 func (s *Store) SaveArtifact(a Artifact) error {
+	return s.SaveArtifactAtomic(a, 0, "")
+}
+
+// SaveArtifactAtomic atomically verifies disk quota, inserts the artifact, and optionally removes a completed upload session.
+func (s *Store) SaveArtifactAtomic(a Artifact, maxDiskBytes int64, deleteUploadID string) error {
 	if a.CreatedAt == "" {
 		a.CreatedAt = nowRFC3339()
 	}
-	_, err := s.wdb.Exec(`INSERT INTO artifacts (id, owner_role, task_id, filename, mime_type, size_bytes, sha256, disk_path, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		a.ID, a.OwnerRole, a.TaskID, a.Filename, a.MimeType, a.SizeBytes, a.SHA256, a.DiskPath, a.CreatedAt)
-	return err
+	tx, err := s.wdb.Begin()
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	if maxDiskBytes > 0 {
+		var used int64
+		if err := tx.QueryRow(`SELECT COALESCE((SELECT SUM(size_bytes) FROM artifacts), 0) + COALESCE((SELECT SUM(total_size) FROM uploads WHERE id != ?), 0)`, deleteUploadID).Scan(&used); err != nil {
+			return err
+		}
+		if used+a.SizeBytes > maxDiskBytes {
+			return fmt.Errorf("%w (%d/%d bytes)", ErrQuotaExceeded, used, maxDiskBytes)
+		}
+	}
+	if _, err := tx.Exec(`INSERT INTO artifacts (id, owner_role, task_id, filename, mime_type, size_bytes, sha256, disk_path, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		a.ID, a.OwnerRole, a.TaskID, a.Filename, a.MimeType, a.SizeBytes, a.SHA256, a.DiskPath, a.CreatedAt); err != nil {
+		return err
+	}
+	if deleteUploadID != "" {
+		if _, err := tx.Exec(`DELETE FROM uploads WHERE id=?`, deleteUploadID); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
 }
 
 // GetArtifact fetches an artifact by ID.
@@ -109,7 +149,7 @@ func (s *Store) GetArtifactsByIDs(ids []string) (map[string]*Artifact, error) {
 	return out, rows.Err()
 }
 
-// CanRoleAccessArtifact enforces artifact ownership or shared task participation.
+// CanRoleAccessArtifact enforces artifact ownership or indexed shared task participation.
 func (s *Store) CanRoleAccessArtifact(a *Artifact, role string) bool {
 	if a == nil {
 		return false
@@ -124,22 +164,119 @@ func (s *Store) CanRoleAccessArtifact(a *Artifact, role string) bool {
 			return true
 		}
 	}
-	needle := `%"` + a.ID + `"%`
 	var ok int
-	err := s.rdb.QueryRow(`SELECT 1 FROM tasks WHERE (from_role=? OR to_role=?) AND (artifact_ids_json LIKE ? OR result_artifact_ids_json LIKE ?) LIMIT 1`,
-		role, role, needle, needle).Scan(&ok)
-	if err == nil && ok == 1 {
-		return true
-	}
-	err = s.rdb.QueryRow(`SELECT 1 FROM task_messages m JOIN tasks t ON m.task_id=t.id WHERE (t.from_role=? OR t.to_role=?) AND m.artifact_ids_json LIKE ? LIMIT 1`,
-		role, role, needle).Scan(&ok)
+	err := s.rdb.QueryRow(`SELECT 1 FROM task_artifacts ta JOIN tasks t ON ta.task_id=t.id WHERE ta.artifact_id=? AND (t.from_role=? OR t.to_role=?) LIMIT 1`,
+		a.ID, role, role).Scan(&ok)
 	return err == nil && ok == 1
+}
+
+// CheckArtifactsAccess verifies in batched indexed queries that role can access every artifact in ids.
+func (s *Store) CheckArtifactsAccess(arts map[string]*Artifact, ids []string, role string) error {
+	if role == config.RoleAdmin {
+		return nil
+	}
+	var needCheck []string
+	taskChecks := map[string][]string{}
+	for _, id := range ids {
+		a := arts[id]
+		if a == nil {
+			return fmt.Errorf("artifact %q not found", id)
+		}
+		if a.OwnerRole == role {
+			continue
+		}
+		needCheck = append(needCheck, id)
+		if a.TaskID != "" {
+			taskChecks[a.TaskID] = append(taskChecks[a.TaskID], id)
+		}
+	}
+	if len(needCheck) == 0 {
+		return nil
+	}
+	allowed := make(map[string]bool, len(needCheck))
+	if len(taskChecks) > 0 {
+		tids := make([]string, 0, len(taskChecks))
+		args := make([]any, 0, len(taskChecks)+2)
+		for tid := range taskChecks {
+			tids = append(tids, tid)
+			args = append(args, tid)
+		}
+		args = append(args, role, role)
+		ph := strings.TrimRight(strings.Repeat("?,", len(tids)), ",")
+		rows, err := s.rdb.Query(`SELECT id FROM tasks WHERE id IN (`+ph+`) AND (from_role=? OR to_role=?)`, args...)
+		if err != nil {
+			return err
+		}
+		for rows.Next() {
+			var tid string
+			if rows.Scan(&tid) == nil {
+				for _, aid := range taskChecks[tid] {
+					allowed[aid] = true
+				}
+			}
+		}
+		_ = rows.Close()
+	}
+	var remaining []string
+	for _, id := range needCheck {
+		if !allowed[id] {
+			remaining = append(remaining, id)
+		}
+	}
+	if len(remaining) > 0 {
+		args := make([]any, 0, len(remaining)+2)
+		for _, id := range remaining {
+			args = append(args, id)
+		}
+		args = append(args, role, role)
+		ph := strings.TrimRight(strings.Repeat("?,", len(remaining)), ",")
+		rows, err := s.rdb.Query(`SELECT DISTINCT ta.artifact_id FROM task_artifacts ta JOIN tasks t ON ta.task_id=t.id WHERE ta.artifact_id IN (`+ph+`) AND (t.from_role=? OR t.to_role=?)`, args...)
+		if err != nil {
+			return err
+		}
+		for rows.Next() {
+			var aid string
+			if rows.Scan(&aid) == nil {
+				allowed[aid] = true
+			}
+		}
+		_ = rows.Close()
+	}
+	for _, id := range needCheck {
+		if !allowed[id] {
+			return fmt.Errorf("forbidden artifact %q", id)
+		}
+	}
+	return nil
 }
 
 // DeleteArtifact removes an artifact record by ID.
 func (s *Store) DeleteArtifact(id string) error {
 	_, err := s.wdb.Exec(`DELETE FROM artifacts WHERE id=?`, id)
 	return err
+}
+
+// DeleteArtifactsByIDs removes multiple artifact records in one transaction.
+func (s *Store) DeleteArtifactsByIDs(ids []string) error {
+	if len(ids) == 0 {
+		return nil
+	}
+	tx, err := s.wdb.Begin()
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	stmt, err := tx.Prepare(`DELETE FROM artifacts WHERE id=?`)
+	if err != nil {
+		return err
+	}
+	defer stmt.Close()
+	for _, id := range ids {
+		if _, err := stmt.Exec(id); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
 }
 
 // ListArtifactsOldestFirst returns all artifacts ordered oldest first for retention/quota reaping.
@@ -185,157 +322,12 @@ func (s *Store) TrackedPaths() (map[string]bool, error) {
 	return paths, rows.Err()
 }
 
-// CreateUpload inserts a resumable upload session.
-func (s *Store) CreateUpload(u UploadSession) error {
-	now := nowRFC3339()
-	if u.CreatedAt == "" {
-		u.CreatedAt = now
-	}
-	u.UpdatedAt = now
-	_, err := s.wdb.Exec(`INSERT INTO uploads (id, owner_role, task_id, filename, mime_type, total_size, received_bytes, expected_sha256, temp_path, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		u.ID, u.OwnerRole, u.TaskID, u.Filename, u.MimeType, u.TotalSize, u.ReceivedBytes, u.ExpectedSHA256, u.TempPath, u.CreatedAt, u.UpdatedAt)
-	return err
-}
-
-// CountActiveUploads returns active upload sessions for ownerRole.
-func (s *Store) CountActiveUploads(ownerRole string) (int, error) {
-	var n int
-	err := s.rdb.QueryRow(`SELECT COUNT(*) FROM uploads WHERE owner_role=?`, ownerRole).Scan(&n)
-	return n, err
-}
-
-// GetUpload fetches an upload session by ID.
-func (s *Store) GetUpload(id string) (*UploadSession, error) {
-	var u UploadSession
-	err := s.rdb.QueryRow(`SELECT id, owner_role, task_id, filename, mime_type, total_size, received_bytes, expected_sha256, temp_path, created_at, updated_at FROM uploads WHERE id=?`, id).
-		Scan(&u.ID, &u.OwnerRole, &u.TaskID, &u.Filename, &u.MimeType, &u.TotalSize, &u.ReceivedBytes, &u.ExpectedSHA256, &u.TempPath, &u.CreatedAt, &u.UpdatedAt)
+// IsPathTracked checks in real time whether fullPath is referenced by any artifact or active upload.
+func (s *Store) IsPathTracked(fullPath string) (bool, error) {
+	var one int
+	err := s.rdb.QueryRow(`SELECT 1 FROM artifacts WHERE disk_path=? UNION ALL SELECT 1 FROM uploads WHERE temp_path=? LIMIT 1`, fullPath, fullPath).Scan(&one)
 	if errors.Is(err, sql.ErrNoRows) {
-		return nil, ErrNotFound
+		return false, nil
 	}
-	return &u, err
-}
-
-// UpdateUploadOffset updates received_bytes on an upload session.
-func (s *Store) UpdateUploadOffset(id string, offset int64) error {
-	_, err := s.wdb.Exec(`UPDATE uploads SET received_bytes=?, updated_at=? WHERE id=?`, offset, nowRFC3339(), id)
-	return err
-}
-
-// DeleteUpload removes an upload session row.
-func (s *Store) DeleteUpload(id string) error {
-	_, err := s.wdb.Exec(`DELETE FROM uploads WHERE id=?`, id)
-	return err
-}
-
-// ListStaleUploads returns upload sessions not updated since cutoff.
-func (s *Store) ListStaleUploads(cutoff time.Time) ([]UploadSession, error) {
-	rows, err := s.rdb.Query(`SELECT id, owner_role, task_id, filename, mime_type, total_size, received_bytes, expected_sha256, temp_path, created_at, updated_at FROM uploads WHERE updated_at < ?`, cutoff.UTC().Format(time.RFC3339))
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var out []UploadSession
-	for rows.Next() {
-		var u UploadSession
-		if err := rows.Scan(&u.ID, &u.OwnerRole, &u.TaskID, &u.Filename, &u.MimeType, &u.TotalSize, &u.ReceivedBytes, &u.ExpectedSHA256, &u.TempPath, &u.CreatedAt, &u.UpdatedAt); err != nil {
-			return nil, err
-		}
-		out = append(out, u)
-	}
-	return out, rows.Err()
-}
-
-// RevokeSession persists a revoked Mcp-Session-Id until its expiration timestamp.
-func (s *Store) RevokeSession(sid string, expiresAt int64) error {
-	_, err := s.wdb.Exec(`INSERT OR REPLACE INTO revoked_sessions (sid, expires_at) VALUES (?, ?)`, sid, expiresAt)
-	return err
-}
-
-// IsSessionRevoked checks whether sid has been revoked.
-func (s *Store) IsSessionRevoked(sid string) bool {
-	var exp int64
-	err := s.rdb.QueryRow(`SELECT expires_at FROM revoked_sessions WHERE sid=?`, sid).Scan(&exp)
-	return err == nil
-}
-
-// PruneOldRecords removes expired revoked sessions and old audit log entries.
-func (s *Store) PruneOldRecords(auditRetentionDays int) {
-	if auditRetentionDays <= 0 {
-		auditRetentionDays = 90
-	}
-	_, _ = s.wdb.Exec(`DELETE FROM revoked_sessions WHERE expires_at < ?`, time.Now().Unix())
-	cutoff := time.Now().UTC().AddDate(0, 0, -auditRetentionDays).Format(time.RFC3339)
-	_, _ = s.wdb.Exec(`DELETE FROM audit_log WHERE created_at < ?`, cutoff)
-}
-
-// AddMessage appends a message to a task; if caller answers a non-human-gated needs_input task, it resumes to queued.
-func (s *Store) AddMessage(taskID, fromRole, body string, artifactIDs []string) (*TaskMessage, error) {
-	t, err := s.GetTask(taskID)
-	if err != nil {
-		return nil, err
-	}
-	if t.Status == StatusNeedsInput && t.RequiresHumanApproval && fromRole != config.RoleAdmin && fromRole != t.ToRole {
-		return nil, ErrHumanApprovalLocked
-	}
-	artJSON, _ := json.Marshal(nonNilSlice(artifactIDs))
-	now := nowRFC3339()
-	res, err := s.wdb.Exec(`INSERT INTO task_messages (task_id, from_role, body, artifact_ids_json, created_at) VALUES (?, ?, ?, ?, ?)`,
-		taskID, fromRole, body, string(artJSON), now)
-	if err != nil {
-		return nil, err
-	}
-	msgID, _ := res.LastInsertId()
-	if t.Status == StatusNeedsInput && !t.RequiresHumanApproval && fromRole != t.ToRole {
-		_, _ = s.wdb.Exec(`UPDATE tasks SET status=?, updated_at=? WHERE id=? AND status=?`, StatusQueued, now, taskID, StatusNeedsInput)
-		s.Notify(t.ToRole)
-		s.Notify("task:" + taskID)
-	}
-	return &TaskMessage{ID: msgID, TaskID: taskID, FromRole: fromRole, Body: body, ArtifactIDs: nonNilSlice(artifactIDs), CreatedAt: now}, nil
-}
-
-// ListMessages returns all messages for a task in chronological order.
-func (s *Store) ListMessages(taskID string) ([]TaskMessage, error) {
-	rows, err := s.rdb.Query(`SELECT id, task_id, from_role, body, artifact_ids_json, created_at FROM task_messages WHERE task_id=? ORDER BY id ASC`, taskID)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var out []TaskMessage
-	for rows.Next() {
-		var m TaskMessage
-		var artJSON string
-		if err := rows.Scan(&m.ID, &m.TaskID, &m.FromRole, &m.Body, &artJSON, &m.CreatedAt); err != nil {
-			return nil, err
-		}
-		_ = json.Unmarshal([]byte(artJSON), &m.ArtifactIDs)
-		out = append(out, m)
-	}
-	return out, rows.Err()
-}
-
-// LogAudit appends an audit event.
-func (s *Store) LogAudit(actorRole, actorID, remoteIP, action, taskID, status, detail string) {
-	_, _ = s.wdb.Exec(`INSERT INTO audit_log (actor_role, actor_id, remote_ip, action, task_id, status, detail, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-		actorRole, actorID, remoteIP, action, taskID, status, detail, nowRFC3339())
-}
-
-// ListAudit returns the most recent audit entries.
-func (s *Store) ListAudit(limit int) ([]AuditEntry, error) {
-	if limit <= 0 || limit > 200 {
-		limit = 30
-	}
-	rows, err := s.rdb.Query(`SELECT id, actor_role, actor_id, remote_ip, action, task_id, status, detail, created_at FROM audit_log ORDER BY id DESC LIMIT ?`, limit)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var out []AuditEntry
-	for rows.Next() {
-		var e AuditEntry
-		if err := rows.Scan(&e.ID, &e.ActorRole, &e.ActorID, &e.RemoteIP, &e.Action, &e.TaskID, &e.Status, &e.Detail, &e.CreatedAt); err != nil {
-			return nil, err
-		}
-		out = append(out, e)
-	}
-	return out, rows.Err()
+	return err == nil, err
 }

@@ -2,6 +2,7 @@
 package auth
 
 import (
+	"container/list"
 	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/hex"
@@ -15,6 +16,8 @@ import (
 
 	"agy-muse-mcp/internal/config"
 )
+
+const maxIPBuckets = 4096
 
 // Principal identifies an authenticated caller.
 type Principal struct {
@@ -30,16 +33,21 @@ type hashedToken struct {
 	hash  [32]byte
 }
 
-// Guard authenticates requests, checks Origin, and enforces per-token and per-IP rate limits.
+// Guard authenticates requests, checks Origin, and enforces isolated per-token and per-IP rate limits.
 type Guard struct {
-	allowedOrigins map[string]bool
-	allowLoopback  bool
+	allowedOrigins     map[string]bool
+	allowLoopback      bool
+	trustedProxyHeader string
 
 	tokenMu sync.RWMutex
 	tokens  []hashedToken
 
-	bucketMu sync.Mutex
-	buckets  map[string]*tokenBucket
+	tokMu      sync.Mutex
+	tokBuckets map[string]*tokenBucket
+
+	ipMu      sync.Mutex
+	ipBuckets map[string]*list.Element
+	ipLRU     *list.List
 
 	waitMu          sync.Mutex
 	waitConcurrency map[string]int
@@ -52,6 +60,11 @@ type tokenBucket struct {
 	last     time.Time
 }
 
+type ipBucketEntry struct {
+	key    string
+	bucket *tokenBucket
+}
+
 // NewGuard initializes a Guard from config.
 func NewGuard(cfg *config.Config) *Guard {
 	origins := map[string]bool{}
@@ -61,12 +74,19 @@ func NewGuard(cfg *config.Config) *Guard {
 		host := strings.ToLower(u.Hostname())
 		allowLoopback = host == "127.0.0.1" || host == "localhost" || host == "::1"
 	}
+	proxyHdr := strings.ToLower(strings.TrimSpace(cfg.TrustedProxyHeader))
+	if proxyHdr == "" {
+		proxyHdr = "x-forwarded-for"
+	}
 	return &Guard{
-		allowedOrigins:  origins,
-		allowLoopback:   allowLoopback,
-		tokens:          compileTokens(cfg.Tokens),
-		buckets:         map[string]*tokenBucket{},
-		waitConcurrency: map[string]int{},
+		allowedOrigins:     origins,
+		allowLoopback:      allowLoopback,
+		trustedProxyHeader: proxyHdr,
+		tokens:             compileTokens(cfg.Tokens),
+		tokBuckets:         map[string]*tokenBucket{},
+		ipBuckets:          map[string]*list.Element{},
+		ipLRU:              list.New(),
+		waitConcurrency:    map[string]int{},
 	}
 }
 
@@ -74,6 +94,11 @@ func compileTokens(records []config.TokenRecord) []hashedToken {
 	out := make([]hashedToken, 0, len(records))
 	for _, rec := range records {
 		if rec.Revoked || rec.SHA256Hash == "" {
+			continue
+		}
+		role := strings.ToLower(strings.TrimSpace(rec.Role))
+		id := strings.TrimSpace(rec.ID)
+		if !config.ValidRole(role) || id == "" || strings.ContainsAny(id, ": \t\r\n") {
 			continue
 		}
 		rawHex := strings.ToLower(strings.TrimSpace(rec.SHA256Hash))
@@ -84,8 +109,8 @@ func compileTokens(records []config.TokenRecord) []hashedToken {
 		var h [32]byte
 		copy(h[:], b)
 		out = append(out, hashedToken{
-			id:    rec.ID,
-			role:  rec.Role,
+			id:    id,
+			role:  role,
 			label: rec.Label,
 			hash:  h,
 		})
@@ -155,53 +180,87 @@ func (g *Guard) CheckOrigin(r *http.Request) bool {
 	return false
 }
 
-// AllowRate checks a named per-token bucket (maxBurst tokens, refillPerMin rate).
+// AllowRate checks an isolated per-token bucket (never evicted by unauthenticated IP floods).
 func (g *Guard) AllowRate(tokenID, scope string, maxBurst float64, refillPerMin float64) bool {
-	return g.allowBucket("tok:"+tokenID+":"+scope, maxBurst, refillPerMin)
-}
-
-// AllowIPRate checks a named per-IP bucket for unauthenticated or download endpoints.
-func (g *Guard) AllowIPRate(ip, scope string, maxBurst float64, refillPerMin float64) bool {
-	return g.allowBucket("ip:"+ip+":"+scope, maxBurst, refillPerMin)
-}
-
-func (g *Guard) allowBucket(key string, maxBurst float64, refillPerMin float64) bool {
+	key := tokenID + ":" + scope
 	now := time.Now()
-	g.bucketMu.Lock()
-	defer g.bucketMu.Unlock()
-	b, ok := g.buckets[key]
+	g.tokMu.Lock()
+	defer g.tokMu.Unlock()
+	b, ok := g.tokBuckets[key]
 	if !ok {
-		if len(g.buckets) > 1024 {
-			for k, v := range g.buckets {
-				if now.Sub(v.last) > 15*time.Minute {
-					delete(g.buckets, k)
-				}
-			}
-		}
-		if len(g.buckets) >= 4096 {
-			// Hard cap to prevent unauthenticated IP-flood memory exhaustion.
-			evicted := 0
-			for k := range g.buckets {
-				delete(g.buckets, k)
-				evicted++
-				if evicted >= 512 {
-					break
+		if len(g.tokBuckets) > 1024 {
+			for k, v := range g.tokBuckets {
+				if now.Sub(v.last) > 30*time.Minute {
+					delete(g.tokBuckets, k)
 				}
 			}
 		}
 		b = &tokenBucket{tokens: maxBurst, max: maxBurst, refillPS: refillPerMin / 60.0, last: now}
-		g.buckets[key] = b
+		g.tokBuckets[key] = b
 	}
+	return consumeBucket(b, now, maxBurst, refillPerMin)
+}
+
+// AllowIPRate checks an O(1) LRU-bounded per-IP bucket (IPv6 normalized to /64).
+func (g *Guard) AllowIPRate(ip, scope string, maxBurst float64, refillPerMin float64) bool {
+	key := normalizeRateIP(ip) + ":" + scope
+	now := time.Now()
+	g.ipMu.Lock()
+	defer g.ipMu.Unlock()
+	if el, ok := g.ipBuckets[key]; ok {
+		g.ipLRU.MoveToFront(el)
+		return consumeBucket(el.Value.(*ipBucketEntry).bucket, now, maxBurst, refillPerMin)
+	}
+	if g.ipLRU.Len() >= maxIPBuckets {
+		// Evict least-recently-used idle bucket in O(1); skip up to 8 active auth-fail lockouts.
+		victim := g.ipLRU.Back()
+		for checked, cur := 0, victim; cur != nil && checked < 8; cur, checked = cur.Prev(), checked+1 {
+			ent := cur.Value.(*ipBucketEntry)
+			if !strings.HasSuffix(ent.key, ":mcp_auth_fail") || now.Sub(ent.bucket.last) > 15*time.Minute || ent.bucket.tokens >= 1.0 {
+				victim = cur
+				break
+			}
+		}
+		if victim != nil {
+			ent := victim.Value.(*ipBucketEntry)
+			delete(g.ipBuckets, ent.key)
+			g.ipLRU.Remove(victim)
+		}
+	}
+	b := &tokenBucket{tokens: maxBurst, max: maxBurst, refillPS: refillPerMin / 60.0, last: now}
+	el := g.ipLRU.PushFront(&ipBucketEntry{key: key, bucket: b})
+	g.ipBuckets[key] = el
+	return consumeBucket(b, now, maxBurst, refillPerMin)
+}
+
+func consumeBucket(b *tokenBucket, now time.Time, maxBurst float64, refillPerMin float64) bool {
+	b.max = maxBurst
+	b.refillPS = refillPerMin / 60.0
 	elapsed := now.Sub(b.last).Seconds()
 	if elapsed > 0 {
 		b.tokens = min(b.max, b.tokens+elapsed*b.refillPS)
 		b.last = now
+	}
+	if b.tokens > b.max {
+		b.tokens = b.max
 	}
 	if b.tokens < 1.0 {
 		return false
 	}
 	b.tokens -= 1.0
 	return true
+}
+
+func normalizeRateIP(raw string) string {
+	ip := net.ParseIP(strings.TrimSpace(raw))
+	if ip == nil {
+		return strings.TrimSpace(raw)
+	}
+	if v4 := ip.To4(); v4 != nil {
+		return v4.String()
+	}
+	// Group IPv6 clients by /64 allocation to prevent trivial subnet-rotation rate-limit bypasses.
+	return ip.Mask(net.CIDRMask(64, 128)).String() + "/64"
 }
 
 // AcquireWaitSlot limits concurrent wait_for_task / wait_task_result long-polls per token.
@@ -233,20 +292,38 @@ func (g *Guard) AcquireWaitSlot(tokenID string, maxConcurrent int) (func(), bool
 	}, true
 }
 
-// ClientIP extracts the client IP honoring X-Real-IP or the rightmost X-Forwarded-For hop
+// ClientIP extracts the client IP using Guard's explicitly configured trusted proxy header
+// when the direct peer is a trusted loopback reverse proxy.
+func (g *Guard) ClientIP(r *http.Request) string {
+	return extractClientIP(r, g.trustedProxyHeader)
+}
+
+// ClientIP extracts the client IP using the rightmost valid X-Forwarded-For hop
 // only when the direct peer is a trusted loopback reverse proxy.
 func ClientIP(r *http.Request) string {
+	return extractClientIP(r, "x-forwarded-for")
+}
+
+func extractClientIP(r *http.Request, trustedHeader string) string {
 	host, _, err := net.SplitHostPort(strings.TrimSpace(r.RemoteAddr))
 	if err != nil {
 		host = strings.TrimSpace(r.RemoteAddr)
 	}
 	ip := net.ParseIP(host)
-	if ip != nil && ip.IsLoopback() {
+	if ip == nil || !ip.IsLoopback() {
+		return host
+	}
+	switch trustedHeader {
+	case "none":
+		return host
+	case "x-real-ip":
 		if xri := strings.TrimSpace(r.Header.Get("X-Real-IP")); xri != "" {
 			if parsed := net.ParseIP(xri); parsed != nil {
 				return parsed.String()
 			}
 		}
+		return host
+	default:
 		if xff := strings.TrimSpace(r.Header.Get("X-Forwarded-For")); xff != "" {
 			parts := strings.Split(xff, ",")
 			for i := len(parts) - 1; i >= 0; i-- {
@@ -255,13 +332,13 @@ func ClientIP(r *http.Request) string {
 				}
 			}
 		}
+		return host
 	}
-	return host
 }
 
-var reSecretPattern = regexp.MustCompile(`(?i)(Bearer\s+[A-Za-z0-9._~+/=-]{8,}|am_(?:mus|ant|adm)_[0-9a-f]{8,}|ses_[0-9]+_[0-9a-f]+_[0-9a-f]{16,}|x-antigravity-csrf-token[:=]\s*[^\s,;]+|sig=[0-9a-f]{16,}|AIza[0-9A-Za-z_-]{20,}|sk-[0-9A-Za-z_-]{16,})`)
+var reSecretPattern = regexp.MustCompile(`(?i)(Bearer\s+[A-Za-z0-9._~+/=-]{8,}|am_(?:mus|ant|adm)_[0-9a-f]{8,}|ses_[0-9]+_[0-9a-f]+_[0-9a-f]{16,}|x-antigravity-csrf-token[:=]\s*[^\s,;]+|sig=[0-9a-f]{16,}|AIza[0-9A-Za-z_-]{20,}|sk-[0-9A-Za-z_-]{16,}|gh[pousr]_[A-Za-z0-9]{20,}|eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,})`)
 
-// Redact strips Bearer tokens, session IDs, CSRF tokens, HMAC signatures, and API keys from log strings.
+// Redact strips Bearer tokens, session IDs, CSRF tokens, HMAC signatures, JWTs, and API keys from log strings.
 func Redact(s string) string {
 	return reSecretPattern.ReplaceAllString(s, "[REDACTED]")
 }

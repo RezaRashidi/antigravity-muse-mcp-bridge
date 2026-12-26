@@ -2,6 +2,7 @@ package artifacts
 
 import (
 	"bytes"
+	"encoding/binary"
 	"encoding/json"
 	"net/http"
 	"path/filepath"
@@ -34,10 +35,25 @@ var allowedMIMEs = map[string]string{
 	"application/json": ".json",
 }
 
+var allowedLocalExts = map[string]bool{
+	".png": true, ".jpg": true, ".jpeg": true, ".webp": true, ".gif": true,
+	".mp3": true, ".wav": true, ".ogg": true, ".m4a": true, ".aac": true, ".flac": true,
+	".mp4": true, ".webm": true, ".mov": true,
+	".pdf": true, ".txt": true, ".md": true, ".json": true, ".csv": true,
+}
+
 var (
-	reDangerousMarkup = regexp.MustCompile(`(?i)<\s*(?:!doctype\s+html|html|head|body|script|svg|iframe|object|embed|math|style|img|link|meta|form)\b`)
-	reDangerousScript = regexp.MustCompile(`(?i)(?:javascript\s*:|\bon(?:load|error|click|mouseover|focus)\s*=)`)
+	reDangerousMarkup = regexp.MustCompile(`(?i)<\s*(?:!doctype\s+html|html|head|body|script|svg|iframe|object|embed|math|style|img|link|meta|form|details|video|audio|marquee|base|template|frameset|input|textarea)\b`)
+	reDangerousScript = regexp.MustCompile(`(?i)(?:(?:java|vb)script\s*:|data\s*:\s*text/html|\bon(?:load|error|click|mouseover|focus|focusin|toggle|start|canplay|animationstart|pointerover)\s*=)`)
 )
+
+func isAllowedUploadExt(path string) bool {
+	ext := strings.ToLower(filepath.Ext(path))
+	if ext == "" {
+		return false
+	}
+	return allowedLocalExts[ext]
+}
 
 func normalizeAllowedMIME(raw string, sniff []byte) (string, string, bool) {
 	base := strings.ToLower(strings.TrimSpace(strings.Split(raw, ";")[0]))
@@ -83,7 +99,7 @@ func detectMagicMIME(b []byte) string {
 		return "audio/flac"
 	case bytes.HasPrefix(b, []byte{0x1A, 0x45, 0xDF, 0xA3}):
 		return "video/webm"
-	case len(b) >= 8 && bytes.Equal(b[4:8], []byte("ftyp")):
+	case len(b) >= 8 && binary.BigEndian.Uint32(b[:4]) >= 8 && bytes.Equal(b[4:8], []byte("ftyp")):
 		return "video/mp4"
 	case bytes.HasPrefix(b, []byte("ID3")):
 		return "audio/mpeg"
@@ -111,13 +127,30 @@ func matchesMagicAndSafe(mimeType string, b []byte) bool {
 	case "audio/flac":
 		return bytes.HasPrefix(b, []byte("fLaC"))
 	case "audio/mpeg", "audio/mp3":
-		return bytes.HasPrefix(b, []byte("ID3")) || (len(b) >= 2 && b[0] == 0xFF && (b[1]&0xE0) == 0xE0)
+		if bytes.HasPrefix(b, []byte("ID3")) {
+			return true
+		}
+		// Require valid MPEG frame header: sync 11 bits, non-reserved version/layer, non-bad bitrate.
+		return len(b) >= 4 && b[0] == 0xFF && (b[1]&0xE0) == 0xE0 &&
+			(b[1]&0x18) != 0x08 && (b[1]&0x06) != 0x00 && (b[2]&0xF0) != 0xF0
 	case "audio/aac":
-		return bytes.HasPrefix(b, []byte("ADIF")) || (len(b) >= 2 && b[0] == 0xFF && (b[1]&0xF0) == 0xF0)
+		if bytes.HasPrefix(b, []byte("ADIF")) {
+			return true
+		}
+		// Require valid ADTS header: 12-bit sync + layer == 00.
+		return len(b) >= 7 && b[0] == 0xFF && (b[1]&0xF6) == 0xF0
 	case "video/mp4", "audio/mp4":
-		return len(b) >= 8 && bytes.Equal(b[4:8], []byte("ftyp"))
+		return len(b) >= 8 && binary.BigEndian.Uint32(b[:4]) >= 8 && bytes.Equal(b[4:8], []byte("ftyp"))
 	case "video/quicktime":
 		if len(b) < 8 {
+			return false
+		}
+		atomSize := binary.BigEndian.Uint32(b[:4])
+		if atomSize != 1 && atomSize < 8 {
+			return false
+		}
+		// Reject ASCII text prefixes masquerading as QuickTime box sizes.
+		if atomSize > 256*1024*1024 {
 			return false
 		}
 		box := string(b[4:8])
@@ -172,19 +205,32 @@ func isSafeTextPayload(mimeType string, b []byte) bool {
 func isBlockedLocalPath(realPath string) bool {
 	lower := strings.ToLower(filepath.ToSlash(realPath))
 	base := strings.ToLower(filepath.Base(realPath))
-	for _, seg := range []string{"/.system_generated/", "/.ssh/", "/.gnupg/", "/.aws/", "/.kube/", "/.git/"} {
+	for _, seg := range []string{"/.system_generated/", "/.ssh/", "/.gnupg/", "/.aws/", "/.kube/", "/.git/", "/daemon/", "/etc/"} {
 		if strings.Contains(lower, seg) {
 			return true
 		}
 	}
+	if strings.HasPrefix(base, "hub_") && strings.HasSuffix(base, ".json") {
+		return true
+	}
+	if strings.HasPrefix(base, ".env") || strings.HasSuffix(base, ".env") {
+		return true
+	}
 	for _, blocked := range []string{
 		"transcript.jsonl", "transcript_full.jsonl", "mcp_config.json", "config.json",
 		"credentials.json", "token.json", "tokens.json", "auth.json", "cookies.json",
-		"session.json", "secrets.yaml", "secrets.yml", ".env", ".npmrc", ".netrc", ".pypirc",
+		"session.json", "secrets.yaml", "secrets.yml", "secrets.json", "keys_pool.json",
+		"service-account.json", "kubeconfig",
+		".npmrc", ".netrc", ".pypirc", ".pgpass", ".htpasswd", ".bash_history", ".zsh_history", ".git-credentials",
 		"id_rsa", "id_ed25519", "id_ecdsa", "id_dsa", "authorized_keys", "known_hosts",
 		"shadow", "passwd",
 	} {
-		if base == blocked || strings.HasPrefix(base, ".env.") {
+		if base == blocked {
+			return true
+		}
+	}
+	for _, sub := range []string{"credential", "secret", "private_key", "id_rsa", "id_ed25519"} {
+		if strings.Contains(base, sub) {
 			return true
 		}
 	}

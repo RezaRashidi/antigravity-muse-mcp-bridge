@@ -1,11 +1,13 @@
 package store
 
 import (
+	"context"
 	"database/sql"
 	"fmt"
 	"os"
 	"path/filepath"
 	"sync"
+	"time"
 
 	_ "modernc.org/sqlite"
 )
@@ -15,22 +17,31 @@ var (
 	ErrLoopLimitExceeded   = errorsNew("loop_limit_exceeded")
 	ErrHumanApprovalLocked = errorsNew("requires_human_approval: only admin can approve or deny")
 	ErrInvalidTransition   = errorsNew("invalid task status transition")
+	ErrQuotaExceeded       = errorsNew("artifact disk quota exceeded")
+	ErrTooManyUploads      = errorsNew("too many concurrent active upload sessions")
 )
 
-// Store wraps SQLite state (separate write and WAL read pools) and targeted wake channels.
+// Store wraps SQLite state (separate immediate-write and WAL read pools), cached revocations, and wake channels.
 type Store struct {
-	wdb     *sql.DB
-	rdb     *sql.DB
-	wakeMu  sync.Mutex
-	waiters map[string]map[chan struct{}]struct{}
+	wdb       *sql.DB
+	rdb       *sql.DB
+	wakeMu    sync.Mutex
+	waiters   map[string]map[chan struct{}]struct{}
+	revokedMu sync.RWMutex
+	revoked   map[string]int64
 }
 
-// Open initializes the SQLite database in WAL mode with schema migrations and read/write pools.
+// Open initializes the SQLite database in WAL mode with schema migrations, 0600 permissions, and read/write pools.
 func Open(dbPath string) (*Store, error) {
 	if err := os.MkdirAll(filepath.Dir(dbPath), 0o700); err != nil {
 		return nil, fmt.Errorf("mkdir db dir: %w", err)
 	}
-	wDSN := dbPath + "?_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)&_pragma=foreign_keys(ON)&_pragma=synchronous(NORMAL)"
+	// Pre-create DB file with 0600 to prevent a creation-time world-readable window.
+	if f, err := os.OpenFile(dbPath, os.O_CREATE|os.O_RDWR, 0o600); err == nil {
+		_ = f.Close()
+	}
+
+	wDSN := dbPath + "?_txlock=immediate&_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)&_pragma=foreign_keys(ON)&_pragma=synchronous(NORMAL)&_pragma=temp_store(MEMORY)&_pragma=cache_size(-8000)"
 	wdb, err := sql.Open("sqlite", wDSN)
 	if err != nil {
 		return nil, fmt.Errorf("open sqlite write pool: %w", err)
@@ -40,7 +51,7 @@ func Open(dbPath string) (*Store, error) {
 		_ = wdb.Close()
 		return nil, err
 	}
-	rDSN := dbPath + "?_pragma=busy_timeout(5000)&_pragma=query_only(ON)"
+	rDSN := dbPath + "?_pragma=busy_timeout(5000)&_pragma=query_only(ON)&_pragma=temp_store(MEMORY)&_pragma=cache_size(-8000)"
 	rdb, err := sql.Open("sqlite", rDSN)
 	if err != nil {
 		_ = wdb.Close()
@@ -50,11 +61,24 @@ func Open(dbPath string) (*Store, error) {
 	_ = os.Chmod(dbPath, 0o600)
 	_ = os.Chmod(dbPath+"-wal", 0o600)
 	_ = os.Chmod(dbPath+"-shm", 0o600)
-	return &Store{
+
+	st := &Store{
 		wdb:     wdb,
 		rdb:     rdb,
 		waiters: map[string]map[chan struct{}]struct{}{},
-	}, nil
+		revoked: map[string]int64{},
+	}
+	if err := st.loadRevokedSessions(); err != nil {
+		_ = st.Close()
+		return nil, err
+	}
+	return st, nil
+}
+
+// Ping verifies read pool responsiveness for health checks.
+func (s *Store) Ping(ctx context.Context) error {
+	var one int
+	return s.rdb.QueryRowContext(ctx, `SELECT 1`).Scan(&one)
 }
 
 // Close closes the underlying SQLite pools.
@@ -65,6 +89,26 @@ func (s *Store) Close() error {
 		return wErr
 	}
 	return rErr
+}
+
+func (s *Store) loadRevokedSessions() error {
+	now := time.Now().Unix()
+	rows, err := s.rdb.Query(`SELECT sid, expires_at FROM revoked_sessions WHERE expires_at >= ?`, now)
+	if err != nil {
+		return fmt.Errorf("load revoked sessions: %w", err)
+	}
+	defer rows.Close()
+	s.revokedMu.Lock()
+	defer s.revokedMu.Unlock()
+	for rows.Next() {
+		var sid string
+		var exp int64
+		if err := rows.Scan(&sid, &exp); err != nil {
+			return err
+		}
+		s.revoked[sid] = exp
+	}
+	return rows.Err()
 }
 
 func initSchema(db *sql.DB) error {
@@ -100,6 +144,7 @@ CREATE TABLE IF NOT EXISTS tasks (
 	updated_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_tasks_to_status ON tasks(to_role, status, created_at);
+CREATE INDEX IF NOT EXISTS idx_tasks_to_created ON tasks(to_role, created_at);
 CREATE INDEX IF NOT EXISTS idx_tasks_from_created ON tasks(from_role, created_at);
 CREATE INDEX IF NOT EXISTS idx_tasks_status_created ON tasks(status, created_at);
 CREATE INDEX IF NOT EXISTS idx_tasks_lease ON tasks(to_role, status, lease_expires_at);
@@ -116,6 +161,14 @@ CREATE TABLE IF NOT EXISTS task_messages (
 );
 CREATE INDEX IF NOT EXISTS idx_msg_task ON task_messages(task_id, id);
 
+CREATE TABLE IF NOT EXISTS task_artifacts (
+	artifact_id TEXT NOT NULL,
+	task_id TEXT NOT NULL,
+	PRIMARY KEY (artifact_id, task_id),
+	FOREIGN KEY(task_id) REFERENCES tasks(id) ON DELETE CASCADE
+);
+CREATE INDEX IF NOT EXISTS idx_task_artifacts_task ON task_artifacts(task_id);
+
 CREATE TABLE IF NOT EXISTS artifacts (
 	id TEXT PRIMARY KEY,
 	owner_role TEXT NOT NULL,
@@ -128,6 +181,7 @@ CREATE TABLE IF NOT EXISTS artifacts (
 	created_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_artifacts_created ON artifacts(created_at);
+CREATE INDEX IF NOT EXISTS idx_artifacts_disk_path ON artifacts(disk_path);
 
 CREATE TABLE IF NOT EXISTS uploads (
 	id TEXT PRIMARY KEY,
@@ -138,11 +192,14 @@ CREATE TABLE IF NOT EXISTS uploads (
 	total_size INTEGER NOT NULL,
 	received_bytes INTEGER NOT NULL DEFAULT 0,
 	expected_sha256 TEXT NOT NULL DEFAULT '',
+	sha_state BLOB,
 	temp_path TEXT NOT NULL,
 	created_at TEXT NOT NULL,
 	updated_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_uploads_updated ON uploads(updated_at);
+CREATE INDEX IF NOT EXISTS idx_uploads_owner ON uploads(owner_role);
+CREATE INDEX IF NOT EXISTS idx_uploads_temp_path ON uploads(temp_path);
 
 CREATE TABLE IF NOT EXISTS revoked_sessions (
 	sid TEXT PRIMARY KEY,
@@ -166,8 +223,20 @@ CREATE INDEX IF NOT EXISTS idx_audit_created ON audit_log(created_at);
 	if _, err := db.Exec(ddl); err != nil {
 		return fmt.Errorf("init schema: %w", err)
 	}
-	// Backwards-compatible migration for existing databases missing started_at.
+	// Backwards-compatible column migrations for existing databases.
 	_, _ = db.Exec(`ALTER TABLE tasks ADD COLUMN started_at TEXT NOT NULL DEFAULT ''`)
+	_, _ = db.Exec(`ALTER TABLE uploads ADD COLUMN sha_state BLOB`)
+
+	// Backfill task_artifacts junction table once from existing JSON arrays (idempotent).
+	_, _ = db.Exec(`INSERT OR IGNORE INTO task_artifacts (artifact_id, task_id)
+		SELECT j.value, t.id FROM tasks t, json_each(t.artifact_ids_json) j
+		WHERE t.artifact_ids_json != '[]' AND typeof(j.value) = 'text' AND j.value != ''`)
+	_, _ = db.Exec(`INSERT OR IGNORE INTO task_artifacts (artifact_id, task_id)
+		SELECT j.value, t.id FROM tasks t, json_each(t.result_artifact_ids_json) j
+		WHERE t.result_artifact_ids_json != '[]' AND typeof(j.value) = 'text' AND j.value != ''`)
+	_, _ = db.Exec(`INSERT OR IGNORE INTO task_artifacts (artifact_id, task_id)
+		SELECT j.value, m.task_id FROM task_messages m, json_each(m.artifact_ids_json) j
+		WHERE m.artifact_ids_json != '[]' AND typeof(j.value) = 'text' AND j.value != ''`)
 	return nil
 }
 

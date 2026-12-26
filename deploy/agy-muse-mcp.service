@@ -5,8 +5,11 @@ Wants=network-online.target
 
 [Service]
 Type=simple
-# Run as a dedicated unprivileged service user (create with: useradd -r -s /usr/sbin/nologin agy-muse-mcp)
-# and grant read-only group access to Antigravity's daemon/brain dirs instead of running as root.
+# Recommended: run both Antigravity and this bridge under a dedicated non-root user/group
+# (e.g. useradd -r -s /usr/sbin/nologin agy-muse-mcp) so antigravity_home & daemon_ca_file
+# do not live under 0700 /root/. If your Antigravity runs as root, override User/Group or
+# expose daemon/brain/media via a shared directory and configure daemon_media_dir instead of /tmp
+# (PrivateTmp=true isolates /tmp by design).
 User=agy-muse-mcp
 Group=agy-muse-mcp
 ExecStart=/usr/local/bin/agy-muse-mcp serve --config /etc/agy-muse-mcp/config.json

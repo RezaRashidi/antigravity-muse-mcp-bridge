@@ -7,6 +7,7 @@ import (
 	"flag"
 	"fmt"
 	"log"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
@@ -26,6 +27,7 @@ import (
 const defaultConfigPath = "/etc/agy-muse-mcp/config.json"
 
 func main() {
+	config.SetSecureUmask()
 	if len(os.Args) < 2 {
 		usage()
 		os.Exit(1)
@@ -64,12 +66,17 @@ func cmdServe(args []string) error {
 	cfgPath := fs.String("config", defaultConfigPath, "path to config.json")
 	_ = fs.Parse(args)
 
+	if warn, err := config.CheckFilePermissions(*cfgPath); err != nil {
+		return err
+	} else if warn != "" {
+		log.Printf("[agy-muse-mcp] security warning: %s", warn)
+	}
 	cfg, err := config.Load(*cfgPath)
 	if err != nil {
 		return err
 	}
-	if len(cfg.SigningSecret) < 32 {
-		return fmt.Errorf("signing_secret must be at least 32 characters; run 'agy-muse-mcp init' first")
+	if err := config.ValidateSigningSecret(cfg.SigningSecret); err != nil {
+		return err
 	}
 	st, err := store.Open(cfg.DBPath)
 	if err != nil {
@@ -95,17 +102,19 @@ func cmdServe(args []string) error {
 		w.Header().Set("Cache-Control", "no-store")
 		mux.ServeHTTP(w, r)
 	})
+
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+
 	srv := &http.Server{
 		Addr:              cfg.ListenAddr,
 		Handler:           secHandler,
+		BaseContext:       func(net.Listener) context.Context { return ctx },
 		ReadHeaderTimeout: 10 * time.Second,
 		ReadTimeout:       130 * time.Second,
 		WriteTimeout:      130 * time.Second,
 		IdleTimeout:       120 * time.Second,
 	}
-
-	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
-	defer stop()
 
 	var wg sync.WaitGroup
 	wg.Add(3)
@@ -122,16 +131,21 @@ func cmdServe(args []string) error {
 		watchConfigTokens(ctx, *cfgPath, guard)
 	}()
 
+	shutdownDone := make(chan struct{})
 	go func() {
+		defer close(shutdownDone)
 		<-ctx.Done()
-		shCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		shCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 		defer cancel()
-		_ = srv.Shutdown(shCtx)
+		if err := srv.Shutdown(shCtx); err != nil {
+			_ = srv.Close()
+		}
 	}()
 
 	log.Printf("[agy-muse-mcp] listening on %s (public=%s)", cfg.ListenAddr, cfg.PublicURL)
 	serveErr := srv.ListenAndServe()
 	stop()
+	<-shutdownDone
 	wg.Wait()
 	mcpSrv.Wait()
 	if serveErr != nil && serveErr != http.ErrServerClosed {
@@ -154,14 +168,15 @@ func watchConfigTokens(ctx context.Context, cfgPath string, guard *auth.Guard) {
 		lastSize = info.Size()
 	}
 
-	reload := func(reason string) {
+	reload := func(reason string) bool {
 		newCfg, err := config.Load(cfgPath)
 		if err != nil {
 			log.Printf("[agy-muse-mcp] token reload (%s) failed: %v", reason, err)
-			return
+			return false
 		}
 		guard.ReloadTokens(newCfg.Tokens)
 		log.Printf("[agy-muse-mcp] reloaded %d token records (%s)", len(newCfg.Tokens), reason)
+		return true
 	}
 
 	tick := time.NewTicker(5 * time.Second)
@@ -171,20 +186,22 @@ func watchConfigTokens(ctx context.Context, cfgPath string, guard *auth.Guard) {
 		case <-ctx.Done():
 			return
 		case <-hup:
-			if info, err := os.Stat(cfgPath); err == nil {
-				lastMod = info.ModTime()
-				lastSize = info.Size()
+			if reload("SIGHUP") {
+				if info, err := os.Stat(cfgPath); err == nil {
+					lastMod = info.ModTime()
+					lastSize = info.Size()
+				}
 			}
-			reload("SIGHUP")
 		case <-tick.C:
 			info, err := os.Stat(cfgPath)
 			if err != nil {
 				continue
 			}
 			if !info.ModTime().Equal(lastMod) || info.Size() != lastSize {
-				lastMod = info.ModTime()
-				lastSize = info.Size()
-				reload("config change")
+				if reload("config change") {
+					lastMod = info.ModTime()
+					lastSize = info.Size()
+				}
 			}
 		}
 	}
@@ -208,16 +225,17 @@ func cmdInit(args []string) error {
 	cfg.PublicURL = strings.TrimRight(strings.TrimSpace(*publicURL), "/")
 	cfg.ListenAddr = strings.TrimSpace(*listenAddr)
 	cfg.SigningSecret = config.RandomHex(32)
-	if *projSpec != "" {
-		parts := strings.Split(*projSpec, ":")
-		if len(parts) >= 2 && parts[0] != "" && parts[1] != "" {
-			envID := ""
-			if len(parts) >= 3 {
-				envID = parts[2]
-			}
-			cfg.AllowedProjects[parts[0]] = config.ProjectTarget{ProjectID: parts[1], EnvironmentID: envID}
-			cfg.DefaultProjectKey = parts[0]
+	if strings.TrimSpace(*projSpec) != "" {
+		parts := strings.Split(strings.TrimSpace(*projSpec), ":")
+		if len(parts) < 2 || len(parts) > 3 || parts[0] == "" || parts[1] == "" {
+			return fmt.Errorf("invalid --project %q (expected key:projectId[:environmentId])", *projSpec)
 		}
+		envID := ""
+		if len(parts) == 3 {
+			envID = parts[2]
+		}
+		cfg.AllowedProjects[parts[0]] = config.ProjectTarget{ProjectID: parts[1], EnvironmentID: envID}
+		cfg.DefaultProjectKey = parts[0]
 	}
 
 	rawMuse, recMuse, err := config.GenerateToken(config.RoleMuse, "muse-primary")
@@ -262,43 +280,55 @@ func cmdToken(args []string) error {
 	tokID := fs.String("id", "", "token ID to revoke")
 	_ = fs.Parse(args[1:])
 
-	cfg, err := config.Load(*cfgPath)
-	if err != nil {
-		return err
-	}
 	switch action {
 	case "list":
+		cfg, err := config.Load(*cfgPath)
+		if err != nil {
+			return err
+		}
 		for _, t := range cfg.Tokens {
 			fmt.Printf("%s\trole=%s\trevoked=%v\tlabel=%s\tcreated=%s\n", t.ID, t.Role, t.Revoked, t.Label, t.CreatedAt)
 		}
 		return nil
 	case "create":
-		raw, rec, err := config.GenerateToken(*role, *label)
-		if err != nil {
-			return err
-		}
-		cfg.Tokens = append(cfg.Tokens, rec)
-		if err := config.Save(*cfgPath, cfg); err != nil {
-			return err
-		}
-		fmt.Printf("id=%s\nrole=%s\ntoken=%s\n", rec.ID, rec.Role, raw)
-		return nil
-	case "revoke":
-		found := false
-		for i := range cfg.Tokens {
-			if cfg.Tokens[i].ID == *tokID {
-				cfg.Tokens[i].Revoked = true
-				found = true
+		return config.WithLock(*cfgPath, func() error {
+			cfg, err := config.Load(*cfgPath)
+			if err != nil {
+				return err
 			}
-		}
-		if !found {
-			return fmt.Errorf("token id %q not found", *tokID)
-		}
-		if err := config.Save(*cfgPath, cfg); err != nil {
-			return err
-		}
-		fmt.Fprintf(os.Stderr, "revoked %s (running server auto-reloads within 5s or immediately on SIGHUP)\n", *tokID)
-		return nil
+			raw, rec, err := config.GenerateToken(*role, *label)
+			if err != nil {
+				return err
+			}
+			cfg.Tokens = append(cfg.Tokens, rec)
+			if err := config.Save(*cfgPath, cfg); err != nil {
+				return err
+			}
+			fmt.Printf("id=%s\nrole=%s\ntoken=%s\n", rec.ID, rec.Role, raw)
+			return nil
+		})
+	case "revoke":
+		return config.WithLock(*cfgPath, func() error {
+			cfg, err := config.Load(*cfgPath)
+			if err != nil {
+				return err
+			}
+			found := false
+			for i := range cfg.Tokens {
+				if cfg.Tokens[i].ID == *tokID {
+					cfg.Tokens[i].Revoked = true
+					found = true
+				}
+			}
+			if !found {
+				return fmt.Errorf("token id %q not found", *tokID)
+			}
+			if err := config.Save(*cfgPath, cfg); err != nil {
+				return err
+			}
+			fmt.Fprintf(os.Stderr, "revoked %s (running server auto-reloads within 5s or immediately on SIGHUP)\n", *tokID)
+			return nil
+		})
 	default:
 		return fmt.Errorf("unknown token subcommand %q", action)
 	}

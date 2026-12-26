@@ -12,6 +12,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"agy-muse-mcp/internal/auth"
 	"agy-muse-mcp/internal/config"
@@ -328,5 +329,205 @@ func TestConcurrentIdempotencyAndAuthHardening(t *testing.T) {
 	}
 	if !strings.Contains(auth.Redact("ses_1700000000_abcdef012345_0123456789abcdef0123456789abcdef"), "[REDACTED]") {
 		t.Fatal("session ID should be redacted")
+	}
+}
+
+func TestAuditSecurityAndPerformanceHardening(t *testing.T) {
+	// 1. ValidateSigningSecret rejects example placeholder (37 chars) and weak secrets.
+	for _, bad := range []string{
+		"",
+		"REPLACE_WITH_64_HEX_CHARS_OR_RUN_INIT",
+		"0123456789abcdef0123456789abcdef",
+		strings.Repeat("a", 64),
+	} {
+		if err := config.ValidateSigningSecret(bad); err == nil {
+			t.Fatalf("ValidateSigningSecret must reject %q", bad)
+		}
+	}
+	if err := config.ValidateSigningSecret(config.RandomHex(32)); err != nil {
+		t.Fatalf("ValidateSigningSecret rejected valid 64-hex key: %v", err)
+	}
+
+	// 2. auth.Guard isolates token buckets from >4096 IP flood and groups IPv6 by /64.
+	pubCfg := config.DefaultConfig()
+	pubCfg.PublicURL = "https://mcp.example.com"
+	g := auth.NewGuard(&pubCfg)
+	if !g.AllowRate("tok_1", "strict", 1, 0.001) {
+		t.Fatal("first token call should pass")
+	}
+	if g.AllowRate("tok_1", "strict", 1, 0.001) {
+		t.Fatal("second token call should be rate limited")
+	}
+	for i := 0; i < 4500; i++ {
+		g.AllowIPRate("198.51.100."+strings.TrimSpace(string(rune('0'+i%10)))+":"+string(rune(i)), "mcp_ip", 5, 5)
+	}
+	if g.AllowRate("tok_1", "strict", 1, 0.001) {
+		t.Fatal("IP flood evicted authenticated token bucket!")
+	}
+	if !g.AllowIPRate("2001:db8:abcd:1234::1", "v6test", 1, 0.001) {
+		t.Fatal("first IPv6 /64 call should pass")
+	}
+	if g.AllowIPRate("2001:db8:abcd:1234::9999", "v6test", 1, 0.001) {
+		t.Fatal("different host in same IPv6 /64 bypassed rate limit")
+	}
+	// Spoofed X-Real-IP must be ignored under default x-forwarded-for proxy mode.
+	spoofReq := httptest.NewRequest(http.MethodGet, "/", nil)
+	spoofReq.RemoteAddr = "127.0.0.1:1234"
+	spoofReq.Header.Set("X-Real-IP", "8.8.8.8")
+	if got := g.ClientIP(spoofReq); got != "127.0.0.1" {
+		t.Fatalf("spoofed X-Real-IP was trusted under default x-forwarded-for mode: %q", got)
+	}
+
+	h := newTestHarness(t)
+
+	// 3. upload_artifact MUST reject empty task_id, nonexistent task_id, and disallowed extensions.
+	otherDir := filepath.Join(h.cfg.AntigravityHome, "brain", "conv-secret")
+	_ = os.MkdirAll(otherDir, 0o700)
+	secretNote := filepath.Join(otherDir, "plan.md")
+	_ = os.WriteFile(secretNote, []byte("# private plan"), 0o600)
+	for i, tid := range []string{"", "tsk_nonexistent_123"} {
+		_, res := h.callMCP(t, h.agyToken, "", "", map[string]any{
+			"jsonrpc": "2.0", "id": 100 + i, "method": "tools/call",
+			"params": map[string]any{"name": "upload_artifact", "arguments": map[string]any{"local_path": secretNote, "task_id": tid}},
+		})
+		if _, isErr := decodeToolResult(t, res); !isErr {
+			t.Fatalf("upload_artifact MUST reject brain access with task_id=%q", tid)
+		}
+	}
+	// Disallowed extension (.sh) forced as text/plain inside allowed dir must fail.
+	tkScoped, _, _ := h.store.CreateTask(store.CreateTaskInput{FromRole: config.RoleMuse, ToRole: config.RoleAntigravity, Kind: "general", Prompt: "ext test"})
+	_ = h.store.SetAgyConversation(tkScoped.ID, "conv-secret")
+	shFile := filepath.Join(otherDir, "deploy.sh")
+	_ = os.WriteFile(shFile, []byte("#!/bin/sh\necho hi\n"), 0o600)
+	_, shRes := h.callMCP(t, h.agyToken, "", "", map[string]any{
+		"jsonrpc": "2.0", "id": 105, "method": "tools/call",
+		"params": map[string]any{"name": "upload_artifact", "arguments": map[string]any{"local_path": shFile, "task_id": tkScoped.ID, "mime_type": "text/plain"}},
+	})
+	if _, isErr := decodeToolResult(t, shRes); !isErr {
+		t.Fatal("upload_artifact MUST reject .sh even when mime_type=text/plain is supplied")
+	}
+
+	// 4. HeartbeatTask must NEVER shorten a longer lease, and RequestInput must reset human_approved.
+	claimed, err := h.store.ClaimNextQueuedTask(config.RoleAntigravity, "agy-bridge", 660)
+	if err != nil || claimed == nil {
+		t.Fatalf("ClaimNextQueuedTask failed: %v", err)
+	}
+	origExp := claimed.LeaseExpiresAt
+	hb, err := h.store.HeartbeatTask(claimed.ID, config.RoleAntigravity, "still working", 180)
+	if err != nil {
+		t.Fatalf("HeartbeatTask failed: %v", err)
+	}
+	if hb.LeaseExpiresAt < origExp {
+		t.Fatalf("HeartbeatTask shortened lease from %d to %d", origExp, hb.LeaseExpiresAt)
+	}
+	if _, err := h.store.RequestInput(claimed.ID, config.RoleAntigravity, "gate 1?", true); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := h.store.ApproveHumanTask(claimed.ID, true, "ok 1"); err != nil {
+		t.Fatal(err)
+	}
+	ri2, err := h.store.RequestInput(claimed.ID, config.RoleAntigravity, "gate 2?", true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ri2.HumanApproved != nil {
+		t.Fatalf("RequestInput must clear stale human_approved, got %v", *ri2.HumanApproved)
+	}
+
+	// 5. Message artifacts are resolved in get_task and indexed in task_artifacts for peer access.
+	artView, err := h.art.SaveBytes(config.RoleMuse, "", "note.txt", "text/plain", []byte("attached via message"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	tkMsg, _, _ := h.store.CreateTask(store.CreateTaskInput{FromRole: config.RoleMuse, ToRole: config.RoleAntigravity, Kind: "general", Prompt: "msg art test"})
+	_, postOut := h.callMCP(t, h.museToken, "", "", map[string]any{
+		"jsonrpc": "2.0", "id": 110, "method": "tools/call",
+		"params": map[string]any{"name": "post_task_message", "arguments": map[string]any{"task_id": tkMsg.ID, "text": "here is file", "artifact_ids": []string{artView.ID}}},
+	})
+	if d, isErr := decodeToolResult(t, postOut); isErr {
+		t.Fatalf("post_task_message failed: %v", d)
+	}
+	_, getOut := h.callMCP(t, h.agyToken, "", "", map[string]any{
+		"jsonrpc": "2.0", "id": 111, "method": "tools/call",
+		"params": map[string]any{"name": "get_task", "arguments": map[string]any{"task_id": tkMsg.ID}},
+	})
+	getData, isErr := decodeToolResult(t, getOut)
+	if isErr {
+		t.Fatalf("get_task failed: %v", getData)
+	}
+	msgArts, _ := getData["message_artifacts"].([]any)
+	if len(msgArts) != 1 {
+		t.Fatalf("expected 1 resolved message_artifacts entry, got %v", getData["message_artifacts"])
+	}
+	// Peer (antigravity) must be able to access message-attached artifact via indexed task_artifacts.
+	if err := h.art.ValidateAccess([]string{artView.ID}, config.RoleAntigravity); err != nil {
+		t.Fatalf("antigravity should access message-attached artifact via task_artifacts: %v", err)
+	}
+
+	// 6. /healthz rejects POST with 405 and returns 200 on GET, and download includes CSP sandbox header.
+	postHealth, err := http.Post(h.ts.URL+"/healthz", "application/json", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	postHealth.Body.Close()
+	if postHealth.StatusCode != http.StatusMethodNotAllowed {
+		t.Fatalf("expected 405 on POST /healthz, got %d", postHealth.StatusCode)
+	}
+	dlResp, err := http.Get(artView.SignedURL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dlResp.Body.Close()
+	if !strings.Contains(dlResp.Header.Get("Content-Security-Policy"), "sandbox") {
+		t.Fatalf("missing CSP sandbox header on artifact download: %q", dlResp.Header.Get("Content-Security-Policy"))
+	}
+
+	// 7. Reaper must NOT delete a freshly finalized artifact whose temp file had an old mtime (>1h).
+	initBody, _ := json.Marshal(map[string]any{"filename": "slow.txt", "mime_type": "text/plain", "total_size": 10})
+	req, _ := http.NewRequest(http.MethodPost, h.ts.URL+"/artifacts/uploads", bytes.NewReader(initBody))
+	req.Header.Set("Authorization", "Bearer "+h.museToken)
+	resp, _ := http.DefaultClient.Do(req)
+	var initOut map[string]any
+	_ = json.NewDecoder(resp.Body).Decode(&initOut)
+	resp.Body.Close()
+	uplID := initOut["upload_id"].(string)
+	uplURL := initOut["upload_url"].(string)
+	req, _ = http.NewRequest(http.MethodPut, uplURL+"?offset=0", bytes.NewReader([]byte("0123456789")))
+	req.Header.Set("Authorization", "Bearer "+h.museToken)
+	resp, _ = http.DefaultClient.Do(req)
+	resp.Body.Close()
+	// Simulate 2-hour idle temp file before /complete.
+	old := time.Now().Add(-2 * time.Hour)
+	_ = os.Chtimes(filepath.Join(h.cfg.ArtifactDir, "tmp", uplID+".part"), old, old)
+	req, _ = http.NewRequest(http.MethodPost, uplURL+"/complete", nil)
+	req.Header.Set("Authorization", "Bearer "+h.museToken)
+	resp, _ = http.DefaultClient.Do(req)
+	var doneView map[string]any
+	_ = json.NewDecoder(resp.Body).Decode(&doneView)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("expected 201 on slow complete, got %d %v", resp.StatusCode, doneView)
+	}
+	h.art.ReapOnce()
+	checkResp, _ := http.Get(doneView["signed_url"].(string))
+	checkResp.Body.Close()
+	if checkResp.StatusCode != http.StatusOK {
+		t.Fatalf("reaper deleted freshly finalized artifact, got status %d", checkResp.StatusCode)
+	}
+
+	// 8. Admin tools/list exposes required 'to' parameter on create_task.
+	_, admTools := h.callMCP(t, h.admToken, "", "", map[string]any{"jsonrpc": "2.0", "id": 120, "method": "tools/list"})
+	foundTo := false
+	for _, item := range admTools["result"].(map[string]any)["tools"].([]any) {
+		tm := item.(map[string]any)
+		if tm["name"] == "create_task" {
+			props := tm["inputSchema"].(map[string]any)["properties"].(map[string]any)
+			if _, ok := props["to"]; ok {
+				foundTo = true
+			}
+		}
+	}
+	if !foundTo {
+		t.Fatal("admin create_task schema missing 'to' property")
 	}
 }

@@ -102,6 +102,7 @@ type UploadSession struct {
 	TotalSize      int64  `json:"total_size"`
 	ReceivedBytes  int64  `json:"received_bytes"`
 	ExpectedSHA256 string `json:"expected_sha256,omitempty"`
+	SHAState       []byte `json:"-"`
 	TempPath       string `json:"-"`
 	CreatedAt      string `json:"created_at"`
 	UpdatedAt      string `json:"updated_at"`
@@ -138,4 +139,8 @@ type CreateTaskInput struct {
 
 func nowRFC3339() string {
 	return time.Now().UTC().Format(time.RFC3339)
+}
+
+func isTerminalStatus(st string) bool {
+	return st == StatusDone || st == StatusFailed || st == StatusCanceled
 }

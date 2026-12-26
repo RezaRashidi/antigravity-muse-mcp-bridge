@@ -714,10 +714,19 @@ func TestUploadArtifactToolAndSecurityBoundaries(t *testing.T) {
 	htmlPath := filepath.Join(brainDir, "xss.txt")
 	_ = os.WriteFile(htmlPath, []byte("<html><script>alert(1)</script></html>"), 0o600)
 
-	// 3. Antigravity uploads valid generated image -> succeeds + signed URL downloadable
+	// 3. Antigravity uploads valid generated image for its scoped conversation task -> succeeds + signed URL downloadable
+	tkUp, _, err := h.store.CreateTask(store.CreateTaskInput{
+		FromRole: config.RoleMuse, ToRole: config.RoleAntigravity, Kind: "media_task", Prompt: "generate dog",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := h.store.SetAgyConversation(tkUp.ID, "conv-1"); err != nil {
+		t.Fatal(err)
+	}
 	_, okUp := h.callMCP(t, h.agyToken, "", "", map[string]any{
 		"jsonrpc": "2.0", "id": 52, "method": "tools/call",
-		"params": map[string]any{"name": "upload_artifact", "arguments": map[string]any{"local_path": goodPath, "task_id": "tsk_demo"}},
+		"params": map[string]any{"name": "upload_artifact", "arguments": map[string]any{"local_path": goodPath, "task_id": tkUp.ID}},
 	})
 	upData, errFlag := decodeToolResult(t, okUp)
 	if errFlag {

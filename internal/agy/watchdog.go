@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"time"
 
+	"agy-muse-mcp/internal/auth"
 	"agy-muse-mcp/internal/config"
 	"agy-muse-mcp/internal/store"
 )
@@ -17,7 +18,9 @@ const (
 )
 
 func (b *Bridge) hasRunningChildConversation(ctx context.Context, ep LSEndpoint, parentID string) bool {
-	out, err := b.callLS(ctx, ep, "/product.v1.ConversationService/ListConversations", map[string]any{
+	cCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	out, err := b.callLS(cCtx, ep, "/product.v1.ConversationService/ListConversations", map[string]any{
 		"parentConversationId": parentID,
 		"includeArchived":      false,
 	})
@@ -57,6 +60,18 @@ func (b *Bridge) latestBrainActivity(convID string) time.Time {
 			if info, iErr := e.Info(); iErr == nil && info.ModTime().After(latest) {
 				latest = info.ModTime()
 			}
+			// Also scan depth-2 subdirectories (e.g. scratch/) since nested writes do not bump parent mtime.
+			// Skip .system_generated because transcript.jsonl inside it is already checked explicitly above.
+			if e.IsDir() && e.Name() != ".system_generated" {
+				sub := filepath.Join(dir, e.Name())
+				if subEntries, sErr := os.ReadDir(sub); sErr == nil {
+					for _, se := range subEntries {
+						if info, iErr := se.Info(); iErr == nil && info.ModTime().After(latest) {
+							latest = info.ModTime()
+						}
+					}
+				}
+			}
 		}
 	}
 	return latest
@@ -71,6 +86,30 @@ func taskStartTime(t *store.Task) time.Time {
 		}
 	}
 	return time.Time{}
+}
+
+func (b *Bridge) taskTimedOut(t *store.Task, now time.Time) bool {
+	started := taskStartTime(t)
+	if started.IsZero() {
+		return false
+	}
+	baseDur := time.Duration(b.cfg.TaskTimeoutMin) * time.Minute
+	maxTotalMin := b.cfg.MaxTaskTotalMin
+	if maxTotalMin < b.cfg.TaskTimeoutMin {
+		maxTotalMin = b.cfg.TaskTimeoutMin
+	}
+	hardDeadline := started.Add(time.Duration(maxTotalMin) * time.Minute)
+	deadline := started.Add(baseDur)
+	if t.LeaseExpiresAt > 0 {
+		leaseWatch := time.Unix(t.LeaseExpiresAt, 0).Add(-30 * time.Second)
+		if leaseWatch.After(deadline) {
+			deadline = leaseWatch
+		}
+	}
+	if deadline.After(hardDeadline) {
+		deadline = hardDeadline
+	}
+	return now.After(deadline)
 }
 
 func (b *Bridge) watchRunning(ctx context.Context) {
@@ -104,16 +143,16 @@ func (b *Bridge) watchRunning(ctx context.Context) {
 	if len(tasks) == 0 {
 		return
 	}
-	ep, err := b.DiscoverLS(ctx)
-	if err != nil {
-		return
-	}
-	maxDur := time.Duration(b.cfg.TaskTimeoutMin) * time.Minute
+
+	// Enforce timeouts even if language_server is down or unreachable.
+	now := time.Now()
+	var live []*store.Task
 	for _, t := range tasks {
-		started := taskStartTime(t)
-		if !started.IsZero() && time.Since(started) > maxDur {
+		if b.taskTimedOut(t, now) {
 			if t.AgyConversationID != "" {
-				_ = b.CancelConversation(ctx, t.AgyConversationID)
+				cCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+				_ = b.CancelConversation(cCtx, t.AgyConversationID)
+				cancel()
 			}
 			_, _ = b.store.DeliverResult(t.ID, config.RoleAdmin, store.StatusFailed, "task timed out in Antigravity", nil, "", nil)
 			b.mu.Lock()
@@ -121,10 +160,23 @@ func (b *Bridge) watchRunning(ctx context.Context) {
 			b.mu.Unlock()
 			continue
 		}
+		live = append(live, t)
+	}
+	if len(live) == 0 {
+		return
+	}
+
+	ep, err := b.DiscoverLS(ctx)
+	if err != nil {
+		return
+	}
+	for _, t := range live {
 		if t.AgyConversationID == "" {
 			continue
 		}
-		out, gErr := b.callLS(ctx, ep, "/product.v1.ConversationService/GetConversation", map[string]any{"conversationId": t.AgyConversationID})
+		gCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		out, gErr := b.callLS(gCtx, ep, "/product.v1.ConversationService/GetConversation", map[string]any{"conversationId": t.AgyConversationID})
+		cancel()
 		if gErr != nil {
 			continue
 		}
@@ -161,14 +213,16 @@ func (b *Bridge) watchRunning(ctx context.Context) {
 		}
 		fallback := b.extractTranscriptReply(t.AgyConversationID)
 		if fallback == "" {
-			fallback = resp.State.Summary
+			fallback = auth.Redact(resp.State.Summary)
 		}
 		if fallback == "" {
 			fallback = "Antigravity conversation finished without explicit deliver_result."
 		}
 		_, _ = b.store.DeliverResult(t.ID, config.RoleAdmin, store.StatusDone, fallback, nil, "", nil)
 		if b.cfg.AutoArchiveDone {
-			_ = b.ArchiveConversation(ctx, t.AgyConversationID)
+			aCtx, aCancel := context.WithTimeout(ctx, 5*time.Second)
+			_ = b.ArchiveConversation(aCtx, t.AgyConversationID)
+			aCancel()
 		}
 		b.mu.Lock()
 		delete(b.idleSeen, t.ID)

@@ -3,11 +3,14 @@
 package mcp
 
 import (
+	"bytes"
+	"context"
 	"crypto/hmac"
 	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/hex"
 	"encoding/json"
+	"io"
 	"net/http"
 	"strconv"
 	"strings"
@@ -27,16 +30,21 @@ var supportedProtocolVersions = map[string]bool{
 	"2025-03-26": true,
 }
 
-const defaultProtocolVersion = "2025-11-25"
+const (
+	defaultProtocolVersion = "2025-11-25"
+	sessionTTL             = 7 * 24 * time.Hour
+)
 
 // Server handles JSON-RPC 2.0 MCP requests over Streamable HTTP.
 type Server struct {
-	cfg   *config.Config
-	store *store.Store
-	guard *auth.Guard
-	art   *artifacts.Manager
-	agy   *agy.Bridge
-	bgWG  sync.WaitGroup
+	cfg     *config.Config
+	store   *store.Store
+	guard   *auth.Guard
+	art     *artifacts.Manager
+	agy     *agy.Bridge
+	bgMu    sync.RWMutex
+	closing bool
+	bgWG    sync.WaitGroup
 }
 
 type rpcRequest struct {
@@ -69,17 +77,46 @@ func NewServer(cfg *config.Config, st *store.Store, guard *auth.Guard, art *arti
 	}
 }
 
-// Wait blocks until any detached background tasks (e.g. post-delivery archive) finish.
+func (s *Server) goBackground(fn func()) {
+	s.bgMu.RLock()
+	if s.closing {
+		s.bgMu.RUnlock()
+		return
+	}
+	s.bgWG.Add(1)
+	s.bgMu.RUnlock()
+	go func() {
+		defer s.bgWG.Done()
+		fn()
+	}()
+}
+
+// Wait blocks new background spawns and waits until active detached tasks finish.
 func (s *Server) Wait() {
+	s.bgMu.Lock()
+	s.closing = true
+	s.bgMu.Unlock()
 	s.bgWG.Wait()
 }
 
 // RegisterRoutes mounts /mcp and /healthz cleanly without redirects.
 func (s *Server) RegisterRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("/mcp", s.handleMCP)
-	mux.HandleFunc("/healthz", func(w http.ResponseWriter, _ *http.Request) {
+	mux.HandleFunc("/healthz", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet && r.Method != http.MethodHead {
+			w.Header().Set("Allow", "GET, HEAD")
+			w.WriteHeader(http.StatusMethodNotAllowed)
+			return
+		}
 		w.Header().Set("Content-Type", "application/json")
 		w.Header().Set("Cache-Control", "no-store")
+		ctx, cancel := context.WithTimeout(r.Context(), 2*time.Second)
+		defer cancel()
+		if err := s.store.Ping(ctx); err != nil {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			_, _ = w.Write([]byte(`{"ok":false,"service":"agy-muse-mcp"}`))
+			return
+		}
 		_, _ = w.Write([]byte(`{"ok":true,"service":"agy-muse-mcp"}`))
 	})
 }
@@ -89,7 +126,7 @@ func (s *Server) handleMCP(w http.ResponseWriter, r *http.Request) {
 		writeRPCErrorHTTP(w, http.StatusForbidden, nil, -32000, "forbidden origin")
 		return
 	}
-	ip := auth.ClientIP(r)
+	ip := s.guard.ClientIP(r)
 	if !s.guard.AllowIPRate(ip, "mcp_ip", 120, 300) {
 		writeRPCErrorHTTP(w, http.StatusTooManyRequests, nil, -32002, "rate limit exceeded")
 		return
@@ -115,8 +152,15 @@ func (s *Server) handleMCP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if r.Method == http.MethodDelete {
+		if !s.guard.AllowRate(p.TokenID, "mcp_del", 20, 30) {
+			writeRPCErrorHTTP(w, http.StatusTooManyRequests, nil, -32002, "session revoke rate limit exceeded")
+			return
+		}
 		if sid := strings.TrimSpace(r.Header.Get("Mcp-Session-Id")); sid != "" {
-			s.deleteSession(sid, p.TokenID)
+			if err := s.deleteSession(sid, p.TokenID); err != nil {
+				writeRPCErrorHTTP(w, http.StatusInternalServerError, nil, -32000, "failed to revoke session")
+				return
+			}
 		}
 		w.WriteHeader(http.StatusNoContent)
 		return
@@ -135,8 +179,14 @@ func (s *Server) handleMCP(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var req rpcRequest
-	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 2<<20)).Decode(&req); err != nil {
+	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, 2<<20))
+	if err := dec.Decode(&req); err != nil {
 		writeRPCErrorHTTP(w, http.StatusBadRequest, nil, -32700, "parse error: "+err.Error())
+		return
+	}
+	var extra any
+	if err := dec.Decode(&extra); err != io.EOF {
+		writeRPCErrorHTTP(w, http.StatusBadRequest, nil, -32700, "parse error: unexpected trailing data")
 		return
 	}
 	if req.JSONRPC != "" && req.JSONRPC != "2.0" {
@@ -145,13 +195,22 @@ func (s *Server) handleMCP(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// JSON-RPC notification (no id) -> 202 Accepted per Streamable HTTP spec.
-	if len(req.ID) == 0 || string(req.ID) == "null" {
+	trimmedID := bytes.TrimSpace(req.ID)
+	if len(trimmedID) == 0 || bytes.Equal(trimmedID, []byte("null")) {
+		if strings.TrimSpace(req.Method) == "" {
+			writeRPCErrorHTTP(w, http.StatusBadRequest, nil, -32600, "method is required")
+			return
+		}
 		w.WriteHeader(http.StatusAccepted)
 		return
 	}
 
 	switch req.Method {
 	case "initialize":
+		if !s.guard.AllowRate(p.TokenID, "mcp_init", 20, 30) {
+			writeRPCErrorHTTP(w, http.StatusTooManyRequests, req.ID, -32002, "initialize rate limit exceeded")
+			return
+		}
 		s.handleInitialize(w, p, req)
 	case "ping":
 		writeRPCResult(w, req.ID, map[string]any{})
@@ -191,7 +250,7 @@ func (s *Server) handleInitialize(w http.ResponseWriter, p auth.Principal, req r
 // createSession issues a stateless HMAC-SHA256 session ID bound to TokenID and SigningSecret
 // so client sessions survive service restarts without allowing cross-token hijacking.
 func (s *Server) createSession(p auth.Principal) string {
-	exp := strconv.FormatInt(time.Now().Add(30*24*time.Hour).Unix(), 10)
+	exp := strconv.FormatInt(time.Now().Add(sessionTTL).Unix(), 10)
 	nonce := config.RandomHex(6)
 	sig := s.signSession(p.TokenID, exp, nonce)
 	return "ses_" + exp + "_" + nonce + "_" + sig
@@ -209,9 +268,7 @@ func (s *Server) validateSession(sid, tokenID string) bool {
 }
 
 func (s *Server) validateSessionExp(sid, tokenID string) (int64, bool) {
-	if s.store.IsSessionRevoked(sid) {
-		return 0, false
-	}
+	// Validate format, expiration, and HMAC in CPU before checking revocation set.
 	parts := strings.Split(sid, "_")
 	if len(parts) != 4 || parts[0] != "ses" {
 		return 0, false
@@ -225,15 +282,18 @@ func (s *Server) validateSessionExp(sid, tokenID string) (int64, bool) {
 	if len(want) != len(got) || subtle.ConstantTimeCompare(want, got) != 1 {
 		return 0, false
 	}
+	if s.store.IsSessionRevoked(sid) {
+		return 0, false
+	}
 	return expUnix, true
 }
 
-func (s *Server) deleteSession(sid, tokenID string) {
+func (s *Server) deleteSession(sid, tokenID string) error {
 	expUnix, ok := s.validateSessionExp(sid, tokenID)
 	if !ok {
-		return
+		return nil
 	}
-	_ = s.store.RevokeSession(sid, expUnix)
+	return s.store.RevokeSession(sid, expUnix)
 }
 
 func writeRPCResult(w http.ResponseWriter, id json.RawMessage, result any) {

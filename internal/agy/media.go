@@ -16,12 +16,16 @@ import (
 	"unicode/utf8"
 
 	"agy-muse-mcp/internal/artifacts"
+	"agy-muse-mcp/internal/auth"
 )
 
 // GenerateImage calls local antigravity-daemon /api/media/image/generate and saves it as a signed artifact.
 func (b *Bridge) GenerateImage(ctx context.Context, ownerRole, prompt, aspectRatio, model string) (*artifacts.ArtifactView, error) {
 	if !isLoopbackURL(b.cfg.DaemonURL) {
 		return nil, fmt.Errorf("refusing non-loopback daemon_url")
+	}
+	if strings.HasPrefix(strings.ToLower(b.cfg.DaemonURL), "https://") && b.dmErr != nil {
+		return nil, b.dmErr
 	}
 	reqBody := map[string]any{"prompt": prompt}
 	if strings.TrimSpace(aspectRatio) != "" {
@@ -44,7 +48,6 @@ func (b *Bridge) GenerateImage(ctx context.Context, ownerRole, prompt, aspectRat
 		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64*1024))
 		_ = resp.Body.Close()
 	}()
-	body, _ := io.ReadAll(io.LimitReader(resp.Body, 25<<20))
 	var out struct {
 		OK     bool   `json:"ok"`
 		Error  string `json:"error"`
@@ -54,22 +57,20 @@ func (b *Bridge) GenerateImage(ctx context.Context, ownerRole, prompt, aspectRat
 			SavedPath string `json:"saved_path"`
 		} `json:"result"`
 	}
-	if err := json.Unmarshal(body, &out); err != nil {
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 25<<20)).Decode(&out); err != nil {
 		return nil, fmt.Errorf("invalid media daemon response (HTTP %d)", resp.StatusCode)
 	}
 	if !out.OK || resp.StatusCode >= 300 {
-		return nil, fmt.Errorf("media image error: %s", out.Error)
+		return nil, fmt.Errorf("media image error: %s", auth.Redact(out.Error))
 	}
 	mime := strings.TrimSpace(out.Result.MimeType)
 	if mime == "" {
 		mime = "image/png"
 	}
 	if out.Result.DataB64 != "" {
-		imgBytes, err := base64.StdEncoding.DecodeString(out.Result.DataB64)
-		if err != nil {
-			return nil, fmt.Errorf("decode image base64: %w", err)
-		}
-		return b.art.SaveBytes(ownerRole, "", "generated.png", mime, imgBytes)
+		// Stream base64 decode directly to disk to keep peak RAM far below MemoryMax.
+		dec := base64.NewDecoder(base64.StdEncoding, strings.NewReader(out.Result.DataB64))
+		return b.art.SaveReader(ownerRole, "", "generated.png", mime, dec, 20<<20, true)
 	}
 	if out.Result.SavedPath != "" {
 		return b.art.SaveFromDaemonFile(ownerRole, out.Result.SavedPath, "generated.png", mime)
@@ -85,24 +86,56 @@ func (b *Bridge) extractTranscriptReply(convID string) string {
 	}
 	defer f.Close()
 
-	const maxLineBytes = 4 * 1024 * 1024
-	br := bufio.NewReaderSize(f, 64*1024)
+	const (
+		tailWindow   = 2 * 1024 * 1024
+		maxLineBytes = 4 * 1024 * 1024
+	)
+	if st, sErr := f.Stat(); sErr == nil && st.Size() > tailWindow {
+		if _, seekErr := f.Seek(st.Size()-tailWindow, io.SeekStart); seekErr == nil {
+			// Discard initial partial line after seeking into the tail window.
+			brTmp := bufio.NewReaderSize(f, 64*1024)
+			_, _, _ = readLineBounded(brTmp, maxLineBytes)
+			return extractFromReader(brTmp, maxLineBytes)
+		}
+	}
+	return extractFromReader(bufio.NewReaderSize(f, 64*1024), maxLineBytes)
+}
+
+func extractFromReader(br *bufio.Reader, maxLineBytes int) string {
 	var last string
 	for {
-		line, rErr := br.ReadBytes('\n')
-		if len(line) > 0 && len(line) <= maxLineBytes {
+		line, tooLong, rErr := readLineBounded(br, maxLineBytes)
+		if !tooLong && len(line) > 0 {
 			if reply := parseAssistantLine(line); reply != "" {
 				last = reply
 			}
 		}
 		if rErr != nil {
-			if errors.Is(rErr, io.EOF) {
-				break
-			}
 			break
 		}
 	}
-	return truncateUTF8(last, 4000)
+	return auth.Redact(truncateUTF8(last, 4000))
+}
+
+// readLineBounded reads a newline-delimited line without allocating unbounded memory on huge lines.
+func readLineBounded(br *bufio.Reader, maxBytes int) ([]byte, bool, error) {
+	var buf []byte
+	tooLong := false
+	for {
+		frag, err := br.ReadSlice('\n')
+		if !tooLong {
+			if len(buf)+len(frag) > maxBytes {
+				buf = nil
+				tooLong = true
+			} else {
+				buf = append(buf, frag...)
+			}
+		}
+		if errors.Is(err, bufio.ErrBufferFull) {
+			continue
+		}
+		return buf, tooLong, err
+	}
 }
 
 func parseAssistantLine(line []byte) string {
@@ -127,48 +160,72 @@ func parseAssistantLine(line []byte) string {
 }
 
 // transcriptHasAsyncWork reports whether the conversation launched a subagent, timer, or background command.
-// Results are cached per (convID, modTime, size) and scanned in fixed-size streaming chunks.
+// Results are latched when true and incrementally scanned from the previous offset to avoid O(N^2) I/O.
 func (b *Bridge) transcriptHasAsyncWork(convID string) bool {
 	p := filepath.Join(b.cfg.AntigravityHome, "brain", convID, ".system_generated", "logs", "transcript.jsonl")
 	st, err := os.Stat(p)
 	if err != nil || !st.Mode().IsRegular() {
 		return false
 	}
+	var startOffset int64
 	b.mu.Lock()
-	if c, ok := b.asyncCache[convID]; ok && c.size == st.Size() && c.modTime.Equal(st.ModTime()) {
-		b.mu.Unlock()
-		return c.hasWork
+	if c, ok := b.asyncCache[convID]; ok {
+		if c.size == st.Size() && c.modTime.Equal(st.ModTime()) {
+			b.mu.Unlock()
+			return c.hasWork
+		}
+		// Only latch or scan incrementally when file genuinely grew with a newer mtime (append-only).
+		if st.Size() > c.size && st.ModTime().After(c.modTime) {
+			if c.hasWork {
+				b.asyncCache[convID] = asyncScanCache{modTime: st.ModTime(), size: st.Size(), offset: st.Size(), hasWork: true}
+				b.mu.Unlock()
+				return true
+			}
+			startOffset = c.offset
+		}
 	}
 	b.mu.Unlock()
 
-	found := scanFileContainsAny(p, [][]byte{
-		[]byte("invoke_subagent"),
-		[]byte(`"schedule"`),
-		[]byte("background task"),
+	found, newOffset := scanFileContainsAnyFrom(p, startOffset, [][]byte{
+		[]byte(`"invoke_subagent"`),
+		[]byte(`"name":"schedule"`),
+		[]byte(`"name": "schedule"`),
+		[]byte(`"background_task"`),
 	})
 	b.mu.Lock()
-	b.asyncCache[convID] = asyncScanCache{modTime: st.ModTime(), size: st.Size(), hasWork: found}
+	b.asyncCache[convID] = asyncScanCache{modTime: st.ModTime(), size: st.Size(), offset: newOffset, hasWork: found}
 	b.mu.Unlock()
 	return found
 }
 
-func scanFileContainsAny(path string, needles [][]byte) bool {
+func scanFileContainsAnyFrom(path string, startOffset int64, needles [][]byte) (bool, int64) {
 	f, err := os.Open(path)
 	if err != nil {
-		return false
+		return false, startOffset
 	}
 	defer f.Close()
 	const overlap = 64
+	seekTo := startOffset - overlap
+	if seekTo < 0 {
+		seekTo = 0
+	}
+	if seekTo > 0 {
+		if _, err := f.Seek(seekTo, io.SeekStart); err != nil {
+			seekTo = 0
+		}
+	}
 	buf := make([]byte, 32*1024+overlap)
 	carry := 0
+	pos := seekTo
 	for {
 		n, rErr := f.Read(buf[carry:])
+		pos += int64(n)
 		total := carry + n
 		if total > 0 {
 			window := buf[:total]
 			for _, needle := range needles {
 				if bytes.Contains(window, needle) {
-					return true
+					return true, pos
 				}
 			}
 			if total > overlap {
@@ -179,7 +236,7 @@ func scanFileContainsAny(path string, needles [][]byte) bool {
 			}
 		}
 		if rErr != nil {
-			return false
+			return false, pos
 		}
 	}
 }

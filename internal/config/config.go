@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"time"
 )
@@ -21,6 +22,11 @@ const (
 	RoleAntigravity = "antigravity"
 	RoleAdmin       = "admin"
 )
+
+// ValidRole reports whether role is one of the three supported bridge roles.
+func ValidRole(role string) bool {
+	return role == RoleMuse || role == RoleAntigravity || role == RoleAdmin
+}
 
 // ProjectTarget maps an allowlisted project key to a concrete Antigravity project/environment.
 type ProjectTarget struct {
@@ -40,25 +46,31 @@ type TokenRecord struct {
 
 // Config defines runtime settings for the MCP bridge server.
 type Config struct {
-	ListenAddr            string                   `json:"listen_addr"`
-	PublicURL             string                   `json:"public_url"`
-	DBPath                string                   `json:"db_path"`
-	ArtifactDir           string                   `json:"artifact_dir"`
-	SigningSecret         string                   `json:"signing_secret"`
-	Tokens                []TokenRecord            `json:"tokens"`
-	AllowedProjects       map[string]ProjectTarget `json:"allowed_projects"`
-	DefaultProjectKey     string                   `json:"default_project_key"`
-	MaxConcurrentAgy      int                      `json:"max_concurrent_agy"`
-	TaskTimeoutMin        int                      `json:"task_timeout_min"`
-	MaxHops               int                      `json:"max_hops"`
-	MaxArtifactBytes      int64                    `json:"max_artifact_bytes"`
-	ArtifactRetentionDays int                      `json:"artifact_retention_days"`
-	MaxArtifactDiskBytes  int64                    `json:"max_artifact_disk_bytes"`
-	DaemonURL             string                   `json:"daemon_url"`
-	DaemonCAFile          string                   `json:"daemon_ca_file"`
-	AntigravityHome       string                   `json:"antigravity_home"`
-	AllowedUploadDirs     []string                 `json:"allowed_upload_dirs,omitempty"`
-	AutoArchiveDone       bool                     `json:"auto_archive_done"`
+	ListenAddr             string                   `json:"listen_addr"`
+	PublicURL              string                   `json:"public_url"`
+	DBPath                 string                   `json:"db_path"`
+	ArtifactDir            string                   `json:"artifact_dir"`
+	SigningSecret          string                   `json:"signing_secret"`
+	Tokens                 []TokenRecord            `json:"tokens"`
+	AllowedProjects        map[string]ProjectTarget `json:"allowed_projects"`
+	DefaultProjectKey      string                   `json:"default_project_key"`
+	AllowUnscopedWorkspace bool                     `json:"allow_unscoped_workspace,omitempty"`
+	AllowedModels          []string                 `json:"allowed_models,omitempty"`
+	TrustedProxyHeader     string                   `json:"trusted_proxy_header,omitempty"`
+	MaxConcurrentAgy       int                      `json:"max_concurrent_agy"`
+	TaskTimeoutMin         int                      `json:"task_timeout_min"`
+	MaxTaskTotalMin        int                      `json:"max_task_total_min,omitempty"`
+	TaskRetentionDays      int                      `json:"task_retention_days,omitempty"`
+	MaxHops                int                      `json:"max_hops"`
+	MaxArtifactBytes       int64                    `json:"max_artifact_bytes"`
+	ArtifactRetentionDays  int                      `json:"artifact_retention_days"`
+	MaxArtifactDiskBytes   int64                    `json:"max_artifact_disk_bytes"`
+	DaemonURL              string                   `json:"daemon_url"`
+	DaemonCAFile           string                   `json:"daemon_ca_file"`
+	DaemonMediaDir         string                   `json:"daemon_media_dir,omitempty"`
+	AntigravityHome        string                   `json:"antigravity_home"`
+	AllowedUploadDirs      []string                 `json:"allowed_upload_dirs,omitempty"`
+	AutoArchiveDone        bool                     `json:"auto_archive_done"`
 }
 
 // DefaultConfig returns secure defaults for local/VPS deployment.
@@ -70,8 +82,11 @@ func DefaultConfig() Config {
 		ArtifactDir:           "/var/lib/agy-muse-mcp/artifacts",
 		AllowedProjects:       map[string]ProjectTarget{},
 		DefaultProjectKey:     "default",
+		TrustedProxyHeader:    "x-forwarded-for",
 		MaxConcurrentAgy:      2,
 		TaskTimeoutMin:        10,
+		MaxTaskTotalMin:       30,
+		TaskRetentionDays:     90,
 		MaxHops:               3,
 		MaxArtifactBytes:      500 * 1024 * 1024, // 500 MiB
 		ArtifactRetentionDays: 7,
@@ -119,11 +134,24 @@ func (c *Config) ApplyDefaults() {
 	if strings.TrimSpace(c.DefaultProjectKey) == "" {
 		c.DefaultProjectKey = def.DefaultProjectKey
 	}
+	c.TrustedProxyHeader = strings.ToLower(strings.TrimSpace(c.TrustedProxyHeader))
+	if c.TrustedProxyHeader == "" {
+		c.TrustedProxyHeader = def.TrustedProxyHeader
+	}
 	if c.MaxConcurrentAgy <= 0 {
 		c.MaxConcurrentAgy = def.MaxConcurrentAgy
 	}
 	if c.TaskTimeoutMin <= 0 {
 		c.TaskTimeoutMin = def.TaskTimeoutMin
+	}
+	if c.MaxTaskTotalMin <= 0 {
+		c.MaxTaskTotalMin = max(c.TaskTimeoutMin*3, def.MaxTaskTotalMin)
+	}
+	if c.MaxTaskTotalMin < c.TaskTimeoutMin {
+		c.MaxTaskTotalMin = c.TaskTimeoutMin
+	}
+	if c.TaskRetentionDays <= 0 {
+		c.TaskRetentionDays = def.TaskRetentionDays
 	}
 	if c.MaxHops <= 0 {
 		c.MaxHops = def.MaxHops
@@ -145,9 +173,63 @@ func (c *Config) ApplyDefaults() {
 	}
 }
 
-// Save writes the config atomically with 0600 permissions.
+// ValidateSigningSecret rejects empty, short, low-entropy, or placeholder signing secrets.
+func ValidateSigningSecret(secret string) error {
+	s := strings.TrimSpace(secret)
+	if len(s) < 32 {
+		return fmt.Errorf("signing_secret must be at least 64 hex chars (32 random bytes); run 'agy-muse-mcp init' first")
+	}
+	upper := strings.ToUpper(s)
+	for _, bad := range []string{"REPLACE", "CHANGEME", "CHANGE_ME", "YOUR_SECRET", "EXAMPLE", "PLACEHOLDER", "DEFAULT_SECRET"} {
+		if strings.Contains(upper, bad) {
+			return fmt.Errorf("signing_secret contains placeholder text; generate a random 64-char hex secret via 'agy-muse-mcp init'")
+		}
+	}
+	uniq := make(map[byte]struct{}, len(s))
+	allHex := true
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		uniq[c] = struct{}{}
+		isHex := (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')
+		if !isHex {
+			allHex = false
+		}
+	}
+	if allHex {
+		if len(s) < 64 || len(uniq) < 8 {
+			return fmt.Errorf("hex signing_secret must be at least 64 high-entropy hex characters (32 bytes)")
+		}
+		return nil
+	}
+	if len(uniq) < 12 {
+		return fmt.Errorf("signing_secret has insufficient entropy")
+	}
+	return nil
+}
+
+// CheckFilePermissions ensures config.json is not world-accessible on Unix systems.
+func CheckFilePermissions(path string) (string, error) {
+	if runtime.GOOS == "windows" {
+		return "", nil
+	}
+	info, err := os.Stat(path)
+	if err != nil {
+		return "", err
+	}
+	perm := info.Mode().Perm()
+	if perm&0o007 != 0 {
+		return "", fmt.Errorf("config %s has insecure world permissions (%04o); run 'chmod 600 %s'", path, perm, path)
+	}
+	if perm&0o070 != 0 {
+		return fmt.Sprintf("config %s is group-accessible (%04o); prefer 0600 if not shared via service group", path, perm), nil
+	}
+	return "", nil
+}
+
+// Save writes the config atomically with 0600 permissions and fsync durability.
 func Save(path string, cfg *Config) error {
-	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return fmt.Errorf("mkdir config dir: %w", err)
 	}
 	raw, err := json.MarshalIndent(cfg, "", "  ")
@@ -156,12 +238,31 @@ func Save(path string, cfg *Config) error {
 	}
 	raw = append(raw, '\n')
 	tmp := path + ".tmp." + RandomHex(6)
-	if err := os.WriteFile(tmp, raw, 0o600); err != nil {
+	f, err := os.OpenFile(tmp, os.O_CREATE|os.O_WRONLY|os.O_EXCL, 0o600)
+	if err != nil {
+		return fmt.Errorf("create temp config: %w", err)
+	}
+	if _, err := f.Write(raw); err != nil {
+		_ = f.Close()
+		_ = os.Remove(tmp)
 		return fmt.Errorf("write temp config: %w", err)
+	}
+	if err := f.Sync(); err != nil {
+		_ = f.Close()
+		_ = os.Remove(tmp)
+		return fmt.Errorf("sync temp config: %w", err)
+	}
+	if err := f.Close(); err != nil {
+		_ = os.Remove(tmp)
+		return fmt.Errorf("close temp config: %w", err)
 	}
 	if err := os.Rename(tmp, path); err != nil {
 		_ = os.Remove(tmp)
 		return fmt.Errorf("rename config: %w", err)
+	}
+	if df, err := os.Open(dir); err == nil {
+		_ = df.Sync()
+		_ = df.Close()
 	}
 	return nil
 }
@@ -184,7 +285,7 @@ func RandomHex(n int) string {
 // GenerateToken creates a prefixed high-entropy token and its hashed record.
 func GenerateToken(role, label string) (string, TokenRecord, error) {
 	role = strings.ToLower(strings.TrimSpace(role))
-	if role != RoleMuse && role != RoleAntigravity && role != RoleAdmin {
+	if !ValidRole(role) {
 		return "", TokenRecord{}, fmt.Errorf("invalid role %q", role)
 	}
 	prefix := "am_" + role[:3] + "_"

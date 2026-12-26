@@ -1,0 +1,238 @@
+package store
+
+import (
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"time"
+
+	"agy-muse-mcp/internal/config"
+)
+
+// CreateUploadAtomic enforces active-upload and disk-quota limits atomically before inserting a session.
+func (s *Store) CreateUploadAtomic(u UploadSession, maxActive int, maxDiskBytes int64) error {
+	now := nowRFC3339()
+	if u.CreatedAt == "" {
+		u.CreatedAt = now
+	}
+	u.UpdatedAt = now
+	tx, err := s.wdb.Begin()
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	if maxActive > 0 {
+		var active int
+		if err := tx.QueryRow(`SELECT COUNT(*) FROM uploads WHERE owner_role=?`, u.OwnerRole).Scan(&active); err != nil {
+			return err
+		}
+		if active >= maxActive {
+			return ErrTooManyUploads
+		}
+	}
+	if maxDiskBytes > 0 {
+		var used int64
+		if err := tx.QueryRow(`SELECT COALESCE((SELECT SUM(size_bytes) FROM artifacts), 0) + COALESCE((SELECT SUM(total_size) FROM uploads), 0)`).Scan(&used); err != nil {
+			return err
+		}
+		if used+u.TotalSize > maxDiskBytes {
+			return fmt.Errorf("%w (%d/%d bytes)", ErrQuotaExceeded, used, maxDiskBytes)
+		}
+	}
+	if _, err := tx.Exec(`INSERT INTO uploads (id, owner_role, task_id, filename, mime_type, total_size, received_bytes, expected_sha256, sha_state, temp_path, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		u.ID, u.OwnerRole, u.TaskID, u.Filename, u.MimeType, u.TotalSize, u.ReceivedBytes, u.ExpectedSHA256, u.SHAState, u.TempPath, u.CreatedAt, u.UpdatedAt); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+// GetUpload fetches an upload session by ID.
+func (s *Store) GetUpload(id string) (*UploadSession, error) {
+	var u UploadSession
+	err := s.rdb.QueryRow(`SELECT id, owner_role, task_id, filename, mime_type, total_size, received_bytes, expected_sha256, sha_state, temp_path, created_at, updated_at FROM uploads WHERE id=?`, id).
+		Scan(&u.ID, &u.OwnerRole, &u.TaskID, &u.Filename, &u.MimeType, &u.TotalSize, &u.ReceivedBytes, &u.ExpectedSHA256, &u.SHAState, &u.TempPath, &u.CreatedAt, &u.UpdatedAt)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	return &u, err
+}
+
+// UpdateUploadProgress updates received_bytes and incremental SHA-256 state on an upload session.
+func (s *Store) UpdateUploadProgress(id string, offset int64, shaState []byte) error {
+	_, err := s.wdb.Exec(`UPDATE uploads SET received_bytes=?, sha_state=?, updated_at=? WHERE id=?`, offset, shaState, nowRFC3339(), id)
+	return err
+}
+
+// DeleteUpload removes an upload session row.
+func (s *Store) DeleteUpload(id string) error {
+	_, err := s.wdb.Exec(`DELETE FROM uploads WHERE id=?`, id)
+	return err
+}
+
+// ListStaleUploads returns upload sessions not updated since cutoff.
+func (s *Store) ListStaleUploads(cutoff time.Time) ([]UploadSession, error) {
+	rows, err := s.rdb.Query(`SELECT id, owner_role, task_id, filename, mime_type, total_size, received_bytes, expected_sha256, sha_state, temp_path, created_at, updated_at FROM uploads WHERE updated_at < ?`, cutoff.UTC().Format(time.RFC3339))
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []UploadSession
+	for rows.Next() {
+		var u UploadSession
+		if err := rows.Scan(&u.ID, &u.OwnerRole, &u.TaskID, &u.Filename, &u.MimeType, &u.TotalSize, &u.ReceivedBytes, &u.ExpectedSHA256, &u.SHAState, &u.TempPath, &u.CreatedAt, &u.UpdatedAt); err != nil {
+			return nil, err
+		}
+		out = append(out, u)
+	}
+	return out, rows.Err()
+}
+
+// RevokeSession persists a revoked Mcp-Session-Id to SQLite and updates the in-memory revocation set.
+func (s *Store) RevokeSession(sid string, expiresAt int64) error {
+	if _, err := s.wdb.Exec(`INSERT OR REPLACE INTO revoked_sessions (sid, expires_at) VALUES (?, ?)`, sid, expiresAt); err != nil {
+		return err
+	}
+	s.revokedMu.Lock()
+	s.revoked[sid] = expiresAt
+	s.revokedMu.Unlock()
+	return nil
+}
+
+// IsSessionRevoked checks the in-memory revocation cache in O(1) without per-request DB I/O.
+func (s *Store) IsSessionRevoked(sid string) bool {
+	s.revokedMu.RLock()
+	exp, ok := s.revoked[sid]
+	s.revokedMu.RUnlock()
+	return ok && exp >= time.Now().Unix()
+}
+
+// PruneOldRecords removes expired revoked sessions, old audit entries, and old terminal tasks.
+func (s *Store) PruneOldRecords(auditRetentionDays, taskRetentionDays int) {
+	if auditRetentionDays <= 0 {
+		auditRetentionDays = 90
+	}
+	if taskRetentionDays <= 0 {
+		taskRetentionDays = 90
+	}
+	nowUnix := time.Now().Unix()
+	_, _ = s.wdb.Exec(`DELETE FROM revoked_sessions WHERE expires_at < ?`, nowUnix)
+	s.revokedMu.Lock()
+	for sid, exp := range s.revoked {
+		if exp < nowUnix {
+			delete(s.revoked, sid)
+		}
+	}
+	s.revokedMu.Unlock()
+
+	auditCutoff := time.Now().UTC().AddDate(0, 0, -auditRetentionDays).Format(time.RFC3339)
+	_, _ = s.wdb.Exec(`DELETE FROM audit_log WHERE created_at < ?`, auditCutoff)
+
+	taskCutoff := time.Now().UTC().AddDate(0, 0, -taskRetentionDays).Format(time.RFC3339)
+	_, _ = s.wdb.Exec(`DELETE FROM tasks WHERE status IN (?, ?, ?) AND updated_at < ?`,
+		StatusDone, StatusFailed, StatusCanceled, taskCutoff)
+}
+
+// AddMessage atomically appends a message and only resumes non-human-gated needs_input tasks.
+func (s *Store) AddMessage(taskID, fromRole, body string, artifactIDs []string) (*TaskMessage, error) {
+	tx, err := s.wdb.Begin()
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	t, err := scanTask(tx.QueryRow(taskSelectSQL+` WHERE id=?`, taskID))
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+	if isTerminalStatus(t.Status) {
+		return nil, ErrInvalidTransition
+	}
+	if t.Status == StatusNeedsInput && t.RequiresHumanApproval && fromRole != config.RoleAdmin && fromRole != t.ToRole {
+		return nil, ErrHumanApprovalLocked
+	}
+	arts := nonNilSlice(artifactIDs)
+	artJSON, _ := json.Marshal(arts)
+	now := nowRFC3339()
+	res, err := tx.Exec(`INSERT INTO task_messages (task_id, from_role, body, artifact_ids_json, created_at) VALUES (?, ?, ?, ?, ?)`,
+		taskID, fromRole, body, string(artJSON), now)
+	if err != nil {
+		return nil, err
+	}
+	msgID, _ := res.LastInsertId()
+	if err := insertTaskArtifacts(tx, taskID, arts); err != nil {
+		return nil, err
+	}
+	resumed := false
+	if t.Status == StatusNeedsInput && !t.RequiresHumanApproval && fromRole != t.ToRole {
+		uRes, uErr := tx.Exec(`UPDATE tasks SET status=?, updated_at=? WHERE id=? AND status=? AND requires_human_approval=0`,
+			StatusQueued, now, taskID, StatusNeedsInput)
+		if uErr != nil {
+			return nil, uErr
+		}
+		if aff, _ := uRes.RowsAffected(); aff > 0 {
+			resumed = true
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	if resumed {
+		s.Notify(t.ToRole)
+		s.Notify("task:" + taskID)
+	}
+	return &TaskMessage{ID: msgID, TaskID: taskID, FromRole: fromRole, Body: body, ArtifactIDs: arts, CreatedAt: now}, nil
+}
+
+// ListMessages returns all messages for a task in chronological order.
+func (s *Store) ListMessages(taskID string) ([]TaskMessage, error) {
+	rows, err := s.rdb.Query(`SELECT id, task_id, from_role, body, artifact_ids_json, created_at FROM task_messages WHERE task_id=? ORDER BY id ASC`, taskID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []TaskMessage
+	for rows.Next() {
+		var m TaskMessage
+		var artJSON string
+		if err := rows.Scan(&m.ID, &m.TaskID, &m.FromRole, &m.Body, &artJSON, &m.CreatedAt); err != nil {
+			return nil, err
+		}
+		_ = json.Unmarshal([]byte(artJSON), &m.ArtifactIDs)
+		out = append(out, m)
+	}
+	return out, rows.Err()
+}
+
+// LogAudit appends an audit event.
+func (s *Store) LogAudit(actorRole, actorID, remoteIP, action, taskID, status, detail string) {
+	_, _ = s.wdb.Exec(`INSERT INTO audit_log (actor_role, actor_id, remote_ip, action, task_id, status, detail, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+		actorRole, actorID, remoteIP, action, taskID, status, detail, nowRFC3339())
+}
+
+// ListAudit returns the most recent audit entries.
+func (s *Store) ListAudit(limit int) ([]AuditEntry, error) {
+	if limit <= 0 {
+		limit = 30
+	} else if limit > 200 {
+		limit = 200
+	}
+	rows, err := s.rdb.Query(`SELECT id, actor_role, actor_id, remote_ip, action, task_id, status, detail, created_at FROM audit_log ORDER BY id DESC LIMIT ?`, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []AuditEntry
+	for rows.Next() {
+		var e AuditEntry
+		if err := rows.Scan(&e.ID, &e.ActorRole, &e.ActorID, &e.RemoteIP, &e.Action, &e.TaskID, &e.Status, &e.Detail, &e.CreatedAt); err != nil {
+			return nil, err
+		}
+		out = append(out, e)
+	}
+	return out, rows.Err()
+}

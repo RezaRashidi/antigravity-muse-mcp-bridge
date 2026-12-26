@@ -53,8 +53,8 @@ func (m *Manager) handleArtifactsRoot(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"error": "POST required"})
 		return
 	}
-	ip := auth.ClientIP(r)
-	if !m.guard.AllowIPRate(ip, "artifact_ip", 60, 180) {
+	ip := m.guard.ClientIP(r)
+	if !m.guard.AllowIPRate(ip, "artifact_upload_ip", 60, 180) {
 		writeJSON(w, http.StatusTooManyRequests, map[string]any{"error": "rate limit exceeded"})
 		return
 	}
@@ -67,6 +67,20 @@ func (m *Manager) handleArtifactsRoot(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusTooManyRequests, map[string]any{"error": "upload rate limit exceeded"})
 		return
 	}
+	if r.ContentLength > maxSingleUploadBytes+multipartOverheadBytes {
+		writeJSON(w, http.StatusRequestEntityTooLarge, map[string]any{"error": "file exceeds 32 MiB single upload limit; use /artifacts/uploads for chunked upload"})
+		return
+	}
+	// Pre-check disk quota before streaming up to 32 MiB onto disk.
+	estBytes := int64(1)
+	if r.ContentLength > 0 {
+		estBytes = min(r.ContentLength, maxSingleUploadBytes)
+	}
+	if err := m.checkDiskQuota(estBytes); err != nil {
+		writeJSON(w, http.StatusInsufficientStorage, map[string]any{"error": err.Error()})
+		return
+	}
+
 	r.Body = http.MaxBytesReader(w, r.Body, maxSingleUploadBytes+multipartOverheadBytes)
 	mr, err := r.MultipartReader()
 	if err != nil {
@@ -91,6 +105,11 @@ func (m *Manager) handleArtifactsRoot(w http.ResponseWriter, r *http.Request) {
 			break
 		}
 		if pErr != nil {
+			var maxErr *http.MaxBytesError
+			if errors.As(pErr, &maxErr) {
+				writeJSON(w, http.StatusRequestEntityTooLarge, map[string]any{"error": "file exceeds 32 MiB single upload limit; use /artifacts/uploads for chunked upload"})
+				return
+			}
 			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "failed reading multipart stream"})
 			return
 		}
@@ -112,7 +131,7 @@ func (m *Manager) handleArtifactsRoot(w http.ResponseWriter, r *http.Request) {
 			filename = part.FileName()
 			partMIME = part.Header.Get("Content-Type")
 			tmpPath = filepath.Join(m.cfg.ArtifactDir, "tmp", "single_"+config.RandomHex(10)+".part")
-			dst, oErr := os.OpenFile(tmpPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
+			dst, oErr := os.OpenFile(tmpPath, os.O_CREATE|os.O_WRONLY|os.O_EXCL, 0o600)
 			if oErr != nil {
 				_ = part.Close()
 				writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "failed to create temp file"})
@@ -124,6 +143,11 @@ func (m *Manager) handleArtifactsRoot(w http.ResponseWriter, r *http.Request) {
 			closeErr := dst.Close()
 			_ = part.Close()
 			if cErr != nil || closeErr != nil {
+				var maxErr *http.MaxBytesError
+				if errors.As(cErr, &maxErr) {
+					writeJSON(w, http.StatusRequestEntityTooLarge, map[string]any{"error": "file exceeds 32 MiB single upload limit; use /artifacts/uploads for chunked upload"})
+					return
+				}
 				writeJSON(w, http.StatusBadRequest, map[string]any{"error": "file stream failed"})
 				return
 			}
@@ -143,16 +167,16 @@ func (m *Manager) handleArtifactsRoot(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "missing or empty 'file' form field"})
 		return
 	}
+	if err := m.ValidateTaskForRole(taskID, p.Role); err != nil {
+		writeJSON(w, http.StatusForbidden, map[string]any{"error": err.Error()})
+		return
+	}
 	if reqMIME == "" {
 		reqMIME = partMIME
 	}
 	normMIME, ext, okMIME := normalizeAllowedMIME(reqMIME, sniffBuf)
 	if !okMIME {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "disallowed mime type"})
-		return
-	}
-	if err := m.checkDiskQuota(written); err != nil {
-		writeJSON(w, http.StatusInsufficientStorage, map[string]any{"error": err.Error()})
 		return
 	}
 
@@ -163,6 +187,8 @@ func (m *Manager) handleArtifactsRoot(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	tmpPath = ""
+	now := time.Now()
+	_ = os.Chtimes(finalPath, now, now)
 
 	art := store.Artifact{
 		ID:        id,
@@ -174,8 +200,12 @@ func (m *Manager) handleArtifactsRoot(w http.ResponseWriter, r *http.Request) {
 		SHA256:    actualSHA,
 		DiskPath:  finalPath,
 	}
-	if err := m.store.SaveArtifact(art); err != nil {
+	if err := m.store.SaveArtifactAtomic(art, m.cfg.MaxArtifactDiskBytes, ""); err != nil {
 		_ = os.Remove(finalPath)
+		if errors.Is(err, store.ErrQuotaExceeded) {
+			writeJSON(w, http.StatusInsufficientStorage, map[string]any{"error": err.Error()})
+			return
+		}
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "failed to persist artifact"})
 		return
 	}
@@ -205,7 +235,7 @@ func (m *Manager) handleArtifactDownload(w http.ResponseWriter, r *http.Request)
 		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"error": "GET required"})
 		return
 	}
-	ip := auth.ClientIP(r)
+	ip := m.guard.ClientIP(r)
 	if !m.guard.AllowIPRate(ip, "artifact_dl", 60, 240) {
 		writeJSON(w, http.StatusTooManyRequests, map[string]any{"error": "download rate limit exceeded"})
 		return
@@ -238,14 +268,23 @@ func (m *Manager) handleArtifactDownload(w http.ResponseWriter, r *http.Request)
 		writeJSON(w, http.StatusForbidden, map[string]any{"error": "forbidden"})
 		return
 	}
-	f, err := os.Open(art.DiskPath)
+
+	filesRoot, err := os.OpenRoot(filepath.Join(m.cfg.ArtifactDir, "files"))
+	if err != nil {
+		http.NotFound(w, r)
+		return
+	}
+	defer filesRoot.Close()
+
+	baseName := filepath.Base(art.DiskPath)
+	f, err := filesRoot.Open(baseName)
 	if err != nil {
 		http.NotFound(w, r)
 		return
 	}
 	defer f.Close()
 	st, err := f.Stat()
-	if err != nil {
+	if err != nil || !st.Mode().IsRegular() {
 		http.NotFound(w, r)
 		return
 	}
@@ -253,10 +292,23 @@ func (m *Manager) handleArtifactDownload(w http.ResponseWriter, r *http.Request)
 	rc := http.NewResponseController(w)
 	_ = rc.SetWriteDeadline(time.Now().Add(30 * time.Minute))
 
-	w.Header().Set("Content-Type", art.MimeType)
+	ct := art.MimeType
+	if strings.HasPrefix(ct, "text/") && !strings.Contains(ct, "charset=") {
+		ct += "; charset=utf-8"
+	}
+	w.Header().Set("Content-Type", ct)
 	w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename=%q`, art.Filename))
 	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Header().Set("Content-Security-Policy", "default-src 'none'; sandbox")
+	w.Header().Set("Cross-Origin-Resource-Policy", "same-origin")
 	w.Header().Set("Cache-Control", "private, no-store")
+	if r.Method == http.MethodGet {
+		if sigOK {
+			m.store.LogAudit("signed_url", "", ip, "artifact_download_signed", art.TaskID, "ok", art.ID)
+		} else {
+			m.store.LogAudit(principal.Role, principal.TokenID, ip, "artifact_download", art.TaskID, "ok", art.ID)
+		}
+	}
 	http.ServeContent(w, r, art.Filename, st.ModTime(), f)
 }
 

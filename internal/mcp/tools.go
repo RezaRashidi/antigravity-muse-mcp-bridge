@@ -24,7 +24,7 @@ func (s *Server) handleToolCall(w http.ResponseWriter, r *http.Request, p auth.P
 		writeRPCErrorHTTP(w, http.StatusOK, req.ID, -32602, "invalid tools/call params")
 		return
 	}
-	ip := auth.ClientIP(r)
+	ip := s.guard.ClientIP(r)
 	switch call.Name {
 	case "create_task":
 		s.toolCreateTask(w, r, p, ip, req.ID, call.Arguments)
@@ -78,6 +78,8 @@ func (s *Server) toolCreateTask(w http.ResponseWriter, _ *http.Request, p auth.P
 	}
 	in.Kind = strings.ToLower(strings.TrimSpace(in.Kind))
 	in.Prompt = strings.TrimSpace(in.Prompt)
+	in.ProjectKey = strings.TrimSpace(in.ProjectKey)
+	in.Model = strings.TrimSpace(in.Model)
 	if in.Prompt == "" || len(in.Prompt) > 32000 {
 		writeToolErr(w, id, "prompt is required (max 32000 chars)")
 		return
@@ -94,12 +96,6 @@ func (s *Server) toolCreateTask(w http.ResponseWriter, _ *http.Request, p auth.P
 		if !store.AllowedAgyKinds[in.Kind] {
 			writeToolErr(w, id, fmt.Sprintf("invalid kind %q for antigravity", in.Kind))
 			return
-		}
-		if in.ProjectKey != "" {
-			if _, ok := s.cfg.AllowedProjects[in.ProjectKey]; !ok {
-				writeToolErr(w, id, fmt.Sprintf("project_key %q is not allowlisted", in.ProjectKey))
-				return
-			}
 		}
 	case config.RoleAntigravity:
 		toRole = config.RoleMuse
@@ -121,6 +117,25 @@ func (s *Server) toolCreateTask(w http.ResponseWriter, _ *http.Request, p auth.P
 	default:
 		writeToolErr(w, id, "forbidden role")
 		return
+	}
+
+	if toRole == config.RoleAntigravity {
+		if len(s.cfg.AllowedProjects) == 0 && !s.cfg.AllowUnscopedWorkspace {
+			writeToolErr(w, id, "no allowed_projects configured on bridge")
+			return
+		}
+		if in.ProjectKey != "" {
+			if _, ok := s.cfg.AllowedProjects[in.ProjectKey]; !ok {
+				writeToolErr(w, id, fmt.Sprintf("project_key %q is not allowlisted", in.ProjectKey))
+				return
+			}
+		}
+		if in.Model != "" {
+			if _, err := agy.ValidateModel(in.Model, s.cfg.AllowedModels); err != nil {
+				writeToolErr(w, id, err.Error())
+				return
+			}
+		}
 	}
 
 	if err := s.art.ValidateAccess(in.ArtifactIDs, p.Role); err != nil {
@@ -145,9 +160,9 @@ func (s *Server) toolCreateTask(w http.ResponseWriter, _ *http.Request, p auth.P
 		Kind:           in.Kind,
 		Prompt:         in.Prompt,
 		Params:         in.Params,
-		ProjectKey:     strings.TrimSpace(in.ProjectKey),
+		ProjectKey:     in.ProjectKey,
 		GitBranch:      branch,
-		Model:          strings.TrimSpace(in.Model),
+		Model:          in.Model,
 		ArtifactIDs:    in.ArtifactIDs,
 		MaxHops:        s.cfg.MaxHops,
 	})
@@ -183,11 +198,15 @@ func (s *Server) toolPostMessage(w http.ResponseWriter, p auth.Principal, ip str
 	}
 	existing, err := s.store.GetTask(strings.TrimSpace(in.TaskID))
 	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			writeToolErr(w, id, "task not found")
+			return
+		}
 		writeToolErr(w, id, err.Error())
 		return
 	}
 	if p.Role != config.RoleAdmin && existing.FromRole != p.Role && existing.ToRole != p.Role {
-		writeToolErr(w, id, "forbidden")
+		writeToolErr(w, id, "task not found")
 		return
 	}
 	if err := s.art.ValidateAccess(in.ArtifactIDs, p.Role); err != nil {
@@ -239,7 +258,11 @@ func (s *Server) toolHeartbeat(w http.ResponseWriter, p auth.Principal, id json.
 		writeToolErr(w, id, "progress_note exceeds 4000 chars")
 		return
 	}
-	t, err := s.store.HeartbeatTask(strings.TrimSpace(in.TaskID), p.Role, strings.TrimSpace(in.ProgressNote), 180)
+	leaseSec := 180
+	if p.Role == config.RoleAntigravity {
+		leaseSec = max(300, s.cfg.TaskTimeoutMin*60)
+	}
+	t, err := s.store.HeartbeatTask(strings.TrimSpace(in.TaskID), p.Role, strings.TrimSpace(in.ProgressNote), leaseSec)
 	if err != nil {
 		writeToolErr(w, id, err.Error())
 		return
@@ -276,15 +299,14 @@ func (s *Server) toolDeliverResult(w http.ResponseWriter, _ *http.Request, p aut
 		writeToolErr(w, id, err.Error())
 		return
 	}
-	t, err := s.store.DeliverResult(strings.TrimSpace(in.TaskID), p.Role, strings.ToLower(strings.TrimSpace(in.Status)), strings.TrimSpace(in.Summary), in.ArtifactIDs, branch, in.Metadata)
+	t, changed, err := s.store.DeliverResultWithChanged(strings.TrimSpace(in.TaskID), p.Role, strings.ToLower(strings.TrimSpace(in.Status)), strings.TrimSpace(in.Summary), in.ArtifactIDs, branch, in.Metadata)
 	if err != nil {
 		writeToolErr(w, id, err.Error())
 		return
 	}
-	if t.ToRole == config.RoleAntigravity && t.AgyConversationID != "" && s.cfg.AutoArchiveDone && s.agy != nil {
-		s.bgWG.Add(1)
-		go func(cid string) {
-			defer s.bgWG.Done()
+	if changed && t.ToRole == config.RoleAntigravity && t.AgyConversationID != "" && s.cfg.AutoArchiveDone && s.agy != nil {
+		cid := t.AgyConversationID
+		s.goBackground(func() {
 			ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 			defer cancel()
 			timer := time.NewTimer(2 * time.Second)
@@ -294,12 +316,15 @@ func (s *Server) toolDeliverResult(w http.ResponseWriter, _ *http.Request, p aut
 				_ = s.agy.ArchiveConversation(ctx, cid)
 			case <-ctx.Done():
 			}
-		}(t.AgyConversationID)
+		})
 	}
-	s.store.LogAudit(p.Role, p.TokenID, ip, "deliver_result", t.ID, t.Status, "")
+	if changed {
+		s.store.LogAudit(p.Role, p.TokenID, ip, "deliver_result", t.ID, t.Status, "")
+	}
 	writeToolOK(w, id, map[string]any{
 		"task_id":          t.ID,
 		"status":           t.Status,
+		"changed":          changed,
 		"result_artifacts": s.art.ResolveViews(t.ResultArtifactIDs, p.Role),
 	})
 }
@@ -327,17 +352,21 @@ func (s *Server) toolCancelTask(w http.ResponseWriter, r *http.Request, p auth.P
 		return
 	}
 	if p.Role != config.RoleAdmin && existing.FromRole != p.Role && existing.ToRole != p.Role {
-		writeToolErr(w, id, "forbidden")
+		writeToolErr(w, id, "task not found")
 		return
 	}
-	t, err := s.store.CancelTask(existing.ID, strings.TrimSpace(in.Reason))
+	t, changed, err := s.store.CancelTaskWithChanged(existing.ID, strings.TrimSpace(in.Reason))
 	if err != nil {
 		writeToolErr(w, id, err.Error())
 		return
 	}
-	if t.AgyConversationID != "" && s.agy != nil {
-		_ = s.agy.CancelConversation(r.Context(), t.AgyConversationID)
+	if changed && t.AgyConversationID != "" && s.agy != nil {
+		cCtx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
+		_ = s.agy.CancelConversation(cCtx, t.AgyConversationID)
+		cancel()
 	}
-	s.store.LogAudit(p.Role, p.TokenID, ip, "cancel_task", t.ID, "ok", auth.Redact(strings.TrimSpace(in.Reason)))
-	writeToolOK(w, id, map[string]any{"task_id": t.ID, "status": t.Status})
+	if changed {
+		s.store.LogAudit(p.Role, p.TokenID, ip, "cancel_task", t.ID, "ok", auth.Redact(strings.TrimSpace(in.Reason)))
+	}
+	writeToolOK(w, id, map[string]any{"task_id": t.ID, "status": t.Status, "changed": changed})
 }

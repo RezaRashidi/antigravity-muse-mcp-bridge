@@ -8,7 +8,7 @@ A lightweight, zero-CGo Go **Streamable HTTP MCP** bridge that connects **Google
 
 [![Release](https://img.shields.io/github/v/release/RezaRashidi/antigravity-muse-mcp-bridge?label=Release&color=2563EB)](https://github.com/RezaRashidi/antigravity-muse-mcp-bridge/releases/latest)
 [![CI](https://github.com/RezaRashidi/antigravity-muse-mcp-bridge/actions/workflows/release.yml/badge.svg)](https://github.com/RezaRashidi/antigravity-muse-mcp-bridge/actions/workflows/release.yml)
-[![Go](https://img.shields.io/badge/Go-1.24%2B-00ADD8?logo=go&logoColor=white)](https://go.dev/)
+[![Go](https://img.shields.io/badge/Go-1.26%2B-00ADD8?logo=go&logoColor=white)](https://go.dev/)
 [![MCP](https://img.shields.io/badge/MCP-Streamable%20HTTP-111827)](https://modelcontextprotocol.io/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-22C55E.svg)](./LICENSE)
 [![Security](https://img.shields.io/badge/Security-Zero--Trust%20RBAC-2563EB)](./SECURITY.md)
@@ -77,7 +77,7 @@ curl -fsSL https://raw.githubusercontent.com/RezaRashidi/antigravity-muse-mcp-br
 ```
 
 <details>
-<summary>Or build from source (Zero CGo, Go 1.24+)</summary>
+<summary>Or build from source (Zero CGo, Go 1.26+)</summary>
 
 ```bash
 git clone https://github.com/RezaRashidi/antigravity-muse-mcp-bridge.git

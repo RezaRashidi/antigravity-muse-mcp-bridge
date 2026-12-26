@@ -2,6 +2,7 @@ package artifacts
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"time"
@@ -10,7 +11,7 @@ import (
 )
 
 // RunReaper periodically deletes expired artifacts, stale uploads, orphaned files,
-// expired revoked sessions, old audit entries, and enforces the total disk cap.
+// expired revoked sessions, old audit/task entries, and enforces the total disk cap.
 func (m *Manager) RunReaper(ctx context.Context) {
 	t := time.NewTicker(30 * time.Minute)
 	defer t.Stop()
@@ -33,8 +34,9 @@ func (m *Manager) ReapOnce() {
 			// Re-verify still stale under the per-upload lock.
 			if cur, gErr := m.store.GetUpload(u.ID); gErr == nil {
 				if ut, pErr := time.Parse(time.RFC3339, cur.UpdatedAt); pErr == nil && time.Since(ut) >= 6*time.Hour {
-					_ = os.Remove(cur.TempPath)
-					_ = m.store.DeleteUpload(cur.ID)
+					if rErr := os.Remove(cur.TempPath); rErr == nil || errors.Is(rErr, os.ErrNotExist) {
+						_ = m.store.DeleteUpload(cur.ID)
+					}
 				}
 			}
 			unlock()
@@ -45,11 +47,13 @@ func (m *Manager) ReapOnce() {
 		cutoff := time.Now().UTC().AddDate(0, 0, -m.cfg.ArtifactRetentionDays)
 		var totalBytes int64
 		var kept []store.Artifact
+		var deleteIDs []string
 		for _, a := range arts {
 			ct, pErr := time.Parse(time.RFC3339, a.CreatedAt)
 			if pErr == nil && ct.Before(cutoff) {
-				_ = os.Remove(a.DiskPath)
-				_ = m.store.DeleteArtifact(a.ID)
+				if rErr := os.Remove(a.DiskPath); rErr == nil || errors.Is(rErr, os.ErrNotExist) {
+					deleteIDs = append(deleteIDs, a.ID)
+				}
 				continue
 			}
 			totalBytes += a.SizeBytes
@@ -59,10 +63,12 @@ func (m *Manager) ReapOnce() {
 			if totalBytes <= m.cfg.MaxArtifactDiskBytes {
 				break
 			}
-			_ = os.Remove(a.DiskPath)
-			_ = m.store.DeleteArtifact(a.ID)
-			totalBytes -= a.SizeBytes
+			if rErr := os.Remove(a.DiskPath); rErr == nil || errors.Is(rErr, os.ErrNotExist) {
+				deleteIDs = append(deleteIDs, a.ID)
+				totalBytes -= a.SizeBytes
+			}
 		}
+		_ = m.store.DeleteArtifactsByIDs(deleteIDs)
 	}
 
 	// Reap orphaned files on disk older than 1 hour that are not tracked in SQLite.
@@ -82,12 +88,17 @@ func (m *Manager) ReapOnce() {
 				if tracked[full] {
 					continue
 				}
-				if info, iErr := e.Info(); iErr == nil && info.ModTime().Before(orphanCutoff) {
+				info, iErr := e.Info()
+				if iErr != nil || !info.ModTime().Before(orphanCutoff) {
+					continue
+				}
+				// Re-verify live DB state before unlinking so a just-finalized upload is never lost.
+				if stillTracked, tErr := m.store.IsPathTracked(full); tErr == nil && !stillTracked {
 					_ = os.Remove(full)
 				}
 			}
 		}
 	}
 
-	m.store.PruneOldRecords(90)
+	m.store.PruneOldRecords(90, m.cfg.TaskRetentionDays)
 }

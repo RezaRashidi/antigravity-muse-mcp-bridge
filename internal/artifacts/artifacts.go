@@ -5,10 +5,8 @@ package artifacts
 import (
 	"crypto/sha256"
 	"encoding/hex"
-	"errors"
 	"fmt"
 	"io"
-	"mime"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -106,7 +104,23 @@ func (m *Manager) checkDiskQuota(addBytes int64) error {
 		return fmt.Errorf("storage quota check failed")
 	}
 	if used+addBytes > m.cfg.MaxArtifactDiskBytes {
-		return fmt.Errorf("artifact disk quota exceeded (%d/%d bytes)", used, m.cfg.MaxArtifactDiskBytes)
+		return fmt.Errorf("%w (%d/%d bytes)", store.ErrQuotaExceeded, used, m.cfg.MaxArtifactDiskBytes)
+	}
+	return nil
+}
+
+// ValidateTaskForRole ensures that an optional task_id exists and is accessible to role.
+func (m *Manager) ValidateTaskForRole(taskID, role string) error {
+	taskID = strings.TrimSpace(taskID)
+	if taskID == "" || role == config.RoleAdmin {
+		return nil
+	}
+	t, err := m.store.GetTask(taskID)
+	if err != nil {
+		return fmt.Errorf("invalid task_id")
+	}
+	if t.FromRole != role && t.ToRole != role {
+		return fmt.Errorf("forbidden task_id")
 	}
 	return nil
 }
@@ -119,7 +133,7 @@ func (m *Manager) RegisterRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("/artifacts/", m.handleArtifactDownload)
 }
 
-// SaveBytes saves raw bytes (e.g. from local image generation) as a managed artifact.
+// SaveBytes saves raw bytes as a managed artifact with atomic disk quota enforcement.
 func (m *Manager) SaveBytes(ownerRole, taskID, filename, mimeType string, data []byte) (*ArtifactView, error) {
 	if len(data) == 0 || int64(len(data)) > m.cfg.MaxArtifactBytes {
 		return nil, fmt.Errorf("artifact size must be 1..%d bytes", m.cfg.MaxArtifactBytes)
@@ -151,7 +165,7 @@ func (m *Manager) SaveBytes(ownerRole, taskID, filename, mimeType string, data [
 		SHA256:    hex.EncodeToString(sum[:]),
 		DiskPath:  diskPath,
 	}
-	if err := m.store.SaveArtifact(art); err != nil {
+	if err := m.store.SaveArtifactAtomic(art, m.cfg.MaxArtifactDiskBytes, ""); err != nil {
 		_ = os.Remove(diskPath)
 		return nil, err
 	}
@@ -159,124 +173,45 @@ func (m *Manager) SaveBytes(ownerRole, taskID, filename, mimeType string, data [
 	return &v, nil
 }
 
-// SaveFromFile validates a local file path against the strict allowlist using kernel-enforced
-// os.OpenRoot confinement (TOCTOU-safe), verifies magic bytes, and streams it into artifact storage.
-func (m *Manager) SaveFromFile(ownerRole, taskID, localPath, filename, mimeType string) (*ArtifactView, error) {
-	roots, err := m.allowedUploadRoots(ownerRole, strings.TrimSpace(taskID))
-	if err != nil {
+// SaveReader streams a reader directly to disk and SHA-256 without buffering the full file in RAM.
+func (m *Manager) SaveReader(ownerRole, taskID, filename, mimeType string, r io.Reader, maxBytes int64, imagesOnly bool) (*ArtifactView, error) {
+	if maxBytes <= 0 || maxBytes > m.cfg.MaxArtifactBytes {
+		maxBytes = m.cfg.MaxArtifactBytes
+	}
+	if err := m.checkDiskQuota(1); err != nil {
 		return nil, err
 	}
-	return m.saveConfinedFile(ownerRole, strings.TrimSpace(taskID), localPath, filename, mimeType, roots, false)
-}
-
-// SaveFromDaemonFile safely ingests an image file saved by the local antigravity-daemon.
-func (m *Manager) SaveFromDaemonFile(ownerRole, savedPath, filename, mimeType string) (*ArtifactView, error) {
-	roots := []string{m.cfg.AntigravityHome, os.TempDir()}
-	roots = append(roots, m.cfg.AllowedUploadDirs...)
-	return m.saveConfinedFile(ownerRole, "", savedPath, filename, mimeType, roots, true)
-}
-
-func (m *Manager) allowedUploadRoots(ownerRole, taskID string) ([]string, error) {
-	brainRoot := filepath.Join(m.cfg.AntigravityHome, "brain")
-	if taskID != "" && ownerRole == config.RoleAntigravity {
-		t, err := m.store.GetTask(taskID)
-		if err == nil && t != nil {
-			if t.FromRole != ownerRole && t.ToRole != ownerRole {
-				return nil, fmt.Errorf("forbidden task_id for upload_artifact")
-			}
-			if t.AgyConversationID != "" {
-				brainRoot = filepath.Join(brainRoot, t.AgyConversationID)
-			}
+	tmpPath := filepath.Join(m.cfg.ArtifactDir, "tmp", "stream_"+config.RandomHex(10)+".part")
+	dst, err := os.OpenFile(tmpPath, os.O_CREATE|os.O_WRONLY|os.O_EXCL, 0o600)
+	if err != nil {
+		return nil, fmt.Errorf("create temp artifact: %w", err)
+	}
+	defer func() {
+		if tmpPath != "" {
+			_ = os.Remove(tmpPath)
 		}
-	}
-	roots := []string{brainRoot}
-	roots = append(roots, m.cfg.AllowedUploadDirs...)
-	return roots, nil
-}
+	}()
 
-func (m *Manager) saveConfinedFile(ownerRole, taskID, localPath, filename, mimeType string, roots []string, imagesOnly bool) (*ArtifactView, error) {
-	cleaned := strings.TrimSpace(localPath)
-	if cleaned == "" || !filepath.IsAbs(cleaned) {
-		return nil, fmt.Errorf("local_path must be an absolute path")
-	}
-	cleanAbs := filepath.Clean(cleaned)
-	if isBlockedLocalPath(cleanAbs) {
-		return nil, fmt.Errorf("local_path is blocked by denylist")
-	}
-	realPath, err := filepath.EvalSymlinks(cleanAbs)
-	if err != nil {
-		return nil, fmt.Errorf("resolve local_path: %w", err)
-	}
-	if isBlockedLocalPath(realPath) {
-		return nil, fmt.Errorf("local_path is blocked by denylist")
-	}
-
-	rootDir, relPath, ok := matchConfinedRoot(realPath, roots)
-	if !ok {
-		return nil, fmt.Errorf("local_path is outside allowed artifact directories")
-	}
-	rootFS, err := os.OpenRoot(rootDir)
-	if err != nil {
-		return nil, fmt.Errorf("open root dir: %w", err)
-	}
-	defer rootFS.Close()
-
-	src, err := rootFS.Open(relPath)
-	if err != nil {
-		return nil, fmt.Errorf("open local_path: %w", err)
-	}
-	defer src.Close()
-
-	st, err := src.Stat()
-	if err != nil {
-		return nil, fmt.Errorf("stat local_path: %w", err)
-	}
-	if !st.Mode().IsRegular() {
-		return nil, fmt.Errorf("local_path must be a regular file")
-	}
-	if st.Size() <= 0 || st.Size() > m.cfg.MaxArtifactBytes {
-		return nil, fmt.Errorf("file size must be 1..%d bytes", m.cfg.MaxArtifactBytes)
-	}
-	if err := m.checkDiskQuota(st.Size()); err != nil {
-		return nil, err
-	}
-
-	headBuf := make([]byte, sniffWindow)
-	hn, readErr := io.ReadFull(src, headBuf)
-	if readErr != nil && !errors.Is(readErr, io.EOF) && !errors.Is(readErr, io.ErrUnexpectedEOF) {
-		return nil, fmt.Errorf("read local_path header: %w", readErr)
-	}
-	if _, err := src.Seek(0, io.SeekStart); err != nil {
-		return nil, fmt.Errorf("seek local_path: %w", err)
-	}
-	reqMIME := strings.TrimSpace(mimeType)
-	if reqMIME == "" {
-		if extMIME := mime.TypeByExtension(strings.ToLower(filepath.Ext(realPath))); extMIME != "" {
-			reqMIME = extMIME
-		}
-	}
-	normMIME, ext, ok := normalizeAllowedMIME(reqMIME, headBuf[:hn])
-	if !ok || (imagesOnly && !strings.HasPrefix(normMIME, "image/")) {
-		return nil, fmt.Errorf("disallowed mime type for file %q", filepath.Base(realPath))
-	}
-
-	id := "art_" + config.RandomHex(10)
-	diskPath := filepath.Join(m.cfg.ArtifactDir, "files", id+ext)
-	dst, err := os.OpenFile(diskPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
-	if err != nil {
-		return nil, fmt.Errorf("create artifact file: %w", err)
-	}
 	h := sha256.New()
-	written, copyErr := io.Copy(io.MultiWriter(dst, h), io.LimitReader(src, m.cfg.MaxArtifactBytes+1))
+	sniff := &limitedCollector{max: sniffWindow}
+	written, copyErr := io.Copy(io.MultiWriter(dst, h, sniff), io.LimitReader(r, maxBytes+1))
 	closeErr := dst.Close()
-	if copyErr != nil || closeErr != nil || written == 0 || written > m.cfg.MaxArtifactBytes {
-		_ = os.Remove(diskPath)
-		return nil, fmt.Errorf("copy artifact failed")
+	if copyErr != nil || closeErr != nil || written == 0 || written > maxBytes {
+		return nil, fmt.Errorf("stream artifact failed")
 	}
+	normMIME, ext, ok := normalizeAllowedMIME(mimeType, sniff.buf)
+	if !ok || (imagesOnly && !strings.HasPrefix(normMIME, "image/")) {
+		return nil, fmt.Errorf("disallowed mime type %q", mimeType)
+	}
+	id := "art_" + config.RandomHex(10)
+	finalPath := filepath.Join(m.cfg.ArtifactDir, "files", id+ext)
+	if err := os.Rename(tmpPath, finalPath); err != nil {
+		return nil, fmt.Errorf("finalize artifact: %w", err)
+	}
+	tmpPath = ""
+	now := time.Now()
+	_ = os.Chtimes(finalPath, now, now)
 
-	if strings.TrimSpace(filename) == "" {
-		filename = filepath.Base(realPath)
-	}
 	art := store.Artifact{
 		ID:        id,
 		OwnerRole: ownerRole,
@@ -285,36 +220,17 @@ func (m *Manager) saveConfinedFile(ownerRole, taskID, localPath, filename, mimeT
 		MimeType:  normMIME,
 		SizeBytes: written,
 		SHA256:    hex.EncodeToString(h.Sum(nil)),
-		DiskPath:  diskPath,
+		DiskPath:  finalPath,
 	}
-	if err := m.store.SaveArtifact(art); err != nil {
-		_ = os.Remove(diskPath)
+	if err := m.store.SaveArtifactAtomic(art, m.cfg.MaxArtifactDiskBytes, ""); err != nil {
+		_ = os.Remove(finalPath)
 		return nil, err
 	}
 	v := m.View(&art, ownerRole)
 	return &v, nil
 }
 
-func matchConfinedRoot(realPath string, roots []string) (string, string, bool) {
-	for _, root := range roots {
-		root = strings.TrimSpace(root)
-		if root == "" {
-			continue
-		}
-		if resolvedRoot, err := filepath.EvalSymlinks(filepath.Clean(root)); err == nil {
-			root = resolvedRoot
-		} else {
-			root = filepath.Clean(root)
-		}
-		rel, err := filepath.Rel(root, realPath)
-		if err == nil && rel != "." && rel != ".." && !strings.HasPrefix(rel, ".."+string(os.PathSeparator)) {
-			return root, rel, true
-		}
-	}
-	return "", "", false
-}
-
-// ValidateAccess verifies that every artifact ID exists and is accessible by role.
+// ValidateAccess verifies in batched indexed queries that every artifact ID exists and is accessible by role.
 func (m *Manager) ValidateAccess(ids []string, role string) error {
 	clean := cleanIDList(ids)
 	if len(clean) == 0 {
@@ -324,16 +240,7 @@ func (m *Manager) ValidateAccess(ids []string, role string) error {
 	if err != nil {
 		return fmt.Errorf("validate artifacts: %w", err)
 	}
-	for _, id := range clean {
-		a, ok := arts[id]
-		if !ok {
-			return fmt.Errorf("artifact %q not found", id)
-		}
-		if !m.store.CanRoleAccessArtifact(a, role) {
-			return fmt.Errorf("forbidden artifact %q", id)
-		}
-	}
-	return nil
+	return m.store.CheckArtifactsAccess(arts, clean, role)
 }
 
 // View builds a signed download view; local_path is strictly withheld from Muse.

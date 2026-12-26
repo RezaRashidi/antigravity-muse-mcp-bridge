@@ -1,0 +1,234 @@
+package store
+
+import (
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"strings"
+	"time"
+
+	"agy-muse-mcp/internal/config"
+)
+
+// SetAgyConversation records the spawned Antigravity conversation ID for a task.
+func (s *Store) SetAgyConversation(taskID, convID string) error {
+	_, err := s.wdb.Exec(`UPDATE tasks SET agy_conversation_id=?, updated_at=? WHERE id=?`, convID, nowRFC3339(), taskID)
+	return err
+}
+
+// SetAgyConversationIfRunning records convID only if the task is still running (preventing cancel races).
+func (s *Store) SetAgyConversationIfRunning(taskID, convID string) (bool, error) {
+	res, err := s.wdb.Exec(`UPDATE tasks SET agy_conversation_id=?, updated_at=? WHERE id=? AND status=?`,
+		convID, nowRFC3339(), taskID, StatusRunning)
+	if err != nil {
+		return false, err
+	}
+	aff, _ := res.RowsAffected()
+	return aff > 0, nil
+}
+
+// HeartbeatTask extends the lease on a running task without ever shortening an existing lease.
+func (s *Store) HeartbeatTask(taskID, actorRole, note string, leaseSec int) (*Task, error) {
+	if leaseSec <= 0 {
+		leaseSec = 180
+	}
+	exp := time.Now().Add(time.Duration(leaseSec) * time.Second).Unix()
+	res, err := s.wdb.Exec(`UPDATE tasks SET lease_expires_at=MAX(lease_expires_at, ?), updated_at=? WHERE id=? AND to_role=? AND status=?`,
+		exp, nowRFC3339(), taskID, actorRole, StatusRunning)
+	if err != nil {
+		return nil, err
+	}
+	if aff, _ := res.RowsAffected(); aff == 0 {
+		return nil, ErrInvalidTransition
+	}
+	if strings.TrimSpace(note) != "" {
+		_, _ = s.AddMessage(taskID, actorRole, note, nil)
+	}
+	return s.GetTask(taskID)
+}
+
+// RequestInput atomically transitions a running/queued task into needs_input and resets stale human_approved state.
+func (s *Store) RequestInput(taskID, actorRole, question string, requiresHuman bool) (*Task, error) {
+	reqInt := 0
+	if requiresHuman {
+		reqInt = 1
+	}
+	tx, err := s.wdb.Begin()
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	now := nowRFC3339()
+	res, err := tx.Exec(`UPDATE tasks SET status=?, question=?, requires_human_approval=?, human_approved=NULL, lease_expires_at=0, updated_at=? WHERE id=? AND to_role=? AND status IN (?, ?)`,
+		StatusNeedsInput, question, reqInt, now, taskID, actorRole, StatusRunning, StatusQueued)
+	if err != nil {
+		return nil, err
+	}
+	if aff, _ := res.RowsAffected(); aff == 0 {
+		return nil, ErrInvalidTransition
+	}
+	if _, err := tx.Exec(`INSERT INTO task_messages (task_id, from_role, body, artifact_ids_json, created_at) VALUES (?, ?, ?, '[]', ?)`,
+		taskID, actorRole, question, now); err != nil {
+		return nil, err
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	s.Notify("task:" + taskID)
+	return s.GetTask(taskID)
+}
+
+// ApproveHumanTask atomically allows admin to approve or deny a human-gated needs_input task.
+func (s *Store) ApproveHumanTask(taskID string, approved bool, note string) (*Task, error) {
+	tx, err := s.wdb.Begin()
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	t, err := scanTask(tx.QueryRow(taskSelectSQL+` WHERE id=?`, taskID))
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+	if t.Status != StatusNeedsInput {
+		return nil, ErrInvalidTransition
+	}
+	appVal := 0
+	nextStatus := StatusCanceled
+	errMsg := "denied by human operator"
+	if approved {
+		appVal = 1
+		nextStatus = StatusQueued
+		errMsg = ""
+	}
+	now := nowRFC3339()
+	res, err := tx.Exec(`UPDATE tasks SET status=?, human_approved=?, error_msg=?, lease_expires_at=0, updated_at=? WHERE id=? AND status=?`,
+		nextStatus, appVal, errMsg, now, taskID, StatusNeedsInput)
+	if err != nil {
+		return nil, err
+	}
+	if aff, _ := res.RowsAffected(); aff == 0 {
+		return nil, ErrInvalidTransition
+	}
+	if strings.TrimSpace(note) != "" {
+		if _, err := tx.Exec(`INSERT INTO task_messages (task_id, from_role, body, artifact_ids_json, created_at) VALUES (?, ?, ?, '[]', ?)`,
+			taskID, config.RoleAdmin, strings.TrimSpace(note), now); err != nil {
+			return nil, err
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	if approved {
+		s.Notify(t.ToRole)
+	}
+	s.Notify("task:" + taskID)
+	return s.GetTask(taskID)
+}
+
+// DeliverResult finalizes a non-terminal task as done or failed without bypassing human approval locks.
+func (s *Store) DeliverResult(taskID, actorRole, status, summary string, artifactIDs []string, gitBranch string, meta json.RawMessage) (*Task, error) {
+	t, _, err := s.DeliverResultWithChanged(taskID, actorRole, status, summary, artifactIDs, gitBranch, meta)
+	return t, err
+}
+
+// DeliverResultWithChanged atomically finalizes a task and reports whether it transitioned from a non-terminal state.
+func (s *Store) DeliverResultWithChanged(taskID, actorRole, status, summary string, artifactIDs []string, gitBranch string, meta json.RawMessage) (*Task, bool, error) {
+	if status != StatusDone && status != StatusFailed {
+		return nil, false, fmt.Errorf("%w: status must be done or failed", ErrInvalidTransition)
+	}
+	tx, err := s.wdb.Begin()
+	if err != nil {
+		return nil, false, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	t, err := scanTask(tx.QueryRow(taskSelectSQL+` WHERE id=?`, taskID))
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, false, ErrNotFound
+	}
+	if err != nil {
+		return nil, false, err
+	}
+	if actorRole != config.RoleAdmin && t.ToRole != actorRole {
+		return nil, false, ErrInvalidTransition
+	}
+	if t.Status == StatusNeedsInput && t.RequiresHumanApproval && actorRole != config.RoleAdmin {
+		return nil, false, ErrHumanApprovalLocked
+	}
+	if isTerminalStatus(t.Status) {
+		return t, false, nil
+	}
+	arts := nonNilSlice(artifactIDs)
+	artJSON, _ := json.Marshal(arts)
+	metaStr := "{}"
+	if len(meta) > 0 && json.Valid(meta) {
+		metaStr = string(meta)
+	}
+	errMsg := ""
+	if status == StatusFailed {
+		errMsg = summary
+	}
+	branch := t.GitBranch
+	if strings.TrimSpace(gitBranch) != "" {
+		branch = strings.TrimSpace(gitBranch)
+	}
+	if _, err := tx.Exec(`UPDATE tasks SET status=?, summary=?, result_artifact_ids_json=?, result_metadata_json=?, git_branch=?, error_msg=?, lease_expires_at=0, updated_at=? WHERE id=? AND status NOT IN (?, ?, ?)`,
+		status, summary, string(artJSON), metaStr, branch, errMsg, nowRFC3339(), taskID, StatusDone, StatusFailed, StatusCanceled); err != nil {
+		return nil, false, err
+	}
+	if err := insertTaskArtifacts(tx, taskID, arts); err != nil {
+		return nil, false, err
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, false, err
+	}
+	s.Notify("task:" + taskID)
+	updated, err := s.GetTask(taskID)
+	return updated, true, err
+}
+
+// CancelTask cancels a non-terminal task.
+func (s *Store) CancelTask(taskID, reason string) (*Task, error) {
+	t, _, err := s.CancelTaskWithChanged(taskID, reason)
+	return t, err
+}
+
+// CancelTaskWithChanged atomically cancels a task and reports whether it transitioned from a non-terminal state.
+func (s *Store) CancelTaskWithChanged(taskID, reason string) (*Task, bool, error) {
+	tx, err := s.wdb.Begin()
+	if err != nil {
+		return nil, false, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	t, err := scanTask(tx.QueryRow(taskSelectSQL+` WHERE id=?`, taskID))
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, false, ErrNotFound
+	}
+	if err != nil {
+		return nil, false, err
+	}
+	if isTerminalStatus(t.Status) {
+		return t, false, nil
+	}
+	res, err := tx.Exec(`UPDATE tasks SET status=?, error_msg=?, lease_expires_at=0, updated_at=? WHERE id=? AND status NOT IN (?, ?, ?)`,
+		StatusCanceled, reason, nowRFC3339(), taskID, StatusDone, StatusFailed, StatusCanceled)
+	if err != nil {
+		return nil, false, err
+	}
+	aff, _ := res.RowsAffected()
+	if err := tx.Commit(); err != nil {
+		return nil, false, err
+	}
+	if aff > 0 {
+		s.Notify("task:" + taskID)
+	}
+	updated, err := s.GetTask(taskID)
+	return updated, aff > 0, err
+}
