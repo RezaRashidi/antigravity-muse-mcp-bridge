@@ -123,7 +123,7 @@ func TestMIMEHardeningReaperConfinementAndScopedUploadSession(t *testing.T) {
 		t.Fatal("earlyChunk0Allowed must allow normal short text chunk 0")
 	}
 
-	// 7. Hardlink (Nlink > 1) inside allowed directory must be rejected on Unix.
+	// 7. Hardlink (Nlink > 1) inside allowed directory must be rejected on Unix and Windows.
 	allowedDir := filepath.Join(dir, "uploads")
 	_ = os.MkdirAll(allowedDir, 0o700)
 	cfg.AllowedUploadDirs = []string{allowedDir}
@@ -134,5 +134,31 @@ func TestMIMEHardeningReaperConfinementAndScopedUploadSession(t *testing.T) {
 		if _, err := mgr.SaveFromFile(config.RoleAdmin, "", linked, "linked.txt", "text/plain"); err == nil {
 			t.Fatal("SaveFromFile must reject hardlinked files (Nlink > 1)")
 		}
+	}
+
+	// 8. Early chunk-0 binary magic rejection catches 40-byte fake PNG immediately.
+	if earlyChunk0Allowed("image/png", bytes.Repeat([]byte("A"), 40)) {
+		t.Fatal("earlyChunk0Allowed must reject 40-byte fake PNG")
+	}
+
+	// 9. Auth-fail lockout on /artifacts rejects even valid token after repeated invalid guesses.
+	for i := 0; i < 17; i++ {
+		rBad, _ := http.NewRequest(http.MethodPost, ts.URL+"/artifacts", nil)
+		rBad.Header.Set("Authorization", "Bearer bad_guess")
+		resBad, err := http.DefaultClient.Do(rBad)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resBad.Body.Close()
+	}
+	rLock, _ := http.NewRequest(http.MethodPost, ts.URL+"/artifacts", nil)
+	rLock.Header.Set("Authorization", "Bearer "+tokA)
+	resLock, err := http.DefaultClient.Do(rLock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resLock.Body.Close()
+	if resLock.StatusCode != http.StatusTooManyRequests {
+		t.Fatalf("expected 429 on /artifacts while IP locked out, got %d", resLock.StatusCode)
 	}
 }

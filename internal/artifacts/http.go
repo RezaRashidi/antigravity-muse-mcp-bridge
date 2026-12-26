@@ -48,8 +48,16 @@ func (m *Manager) handleArtifactsRoot(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusTooManyRequests, map[string]any{"error": "rate limit exceeded"})
 		return
 	}
+	if m.guard.IsAuthBlocked(ip) {
+		writeJSON(w, http.StatusTooManyRequests, map[string]any{"error": "too many authentication failures"})
+		return
+	}
 	p, ok := m.guard.Authenticate(r)
 	if !ok {
+		if !m.guard.AllowAuthFailRate(ip, 15, 30) {
+			writeJSON(w, http.StatusTooManyRequests, map[string]any{"error": "too many authentication failures"})
+			return
+		}
 		writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "unauthorized"})
 		return
 	}
@@ -82,10 +90,12 @@ func (m *Manager) handleArtifactsRoot(w http.ResponseWriter, r *http.Request) {
 	if r.ContentLength > 0 && r.ContentLength < expectedBytes {
 		expectedBytes = r.ContentLength
 	}
-	if err := m.checkFreeDisk(expectedBytes); err != nil {
+	releaseDisk, err := m.reserveDisk(expectedBytes)
+	if err != nil {
 		writeJSON(w, http.StatusInsufficientStorage, map[string]any{"error": err.Error()})
 		return
 	}
+	defer releaseDisk()
 	cfg := m.cfgNow()
 	remainingQuota := int64(-1)
 	if cfg.MaxArtifactDiskBytes > 0 {
@@ -183,9 +193,13 @@ func (m *Manager) handleArtifactsRoot(w http.ResponseWriter, r *http.Request) {
 			sniff := &limitedCollector{max: sniffWindow}
 			dr := newDeadlineReader(part, rc, maxUploadWallDuration)
 			n, cErr := io.Copy(io.MultiWriter(dst, h, sniff), io.LimitReader(dr, streamCap+1))
+			var syncErr error
+			if cErr == nil && n > 0 && n <= maxSingleUploadBytes {
+				syncErr = dst.Sync()
+			}
 			closeErr := dst.Close()
 			_ = part.Close()
-			if cErr != nil || closeErr != nil {
+			if cErr != nil || syncErr != nil || closeErr != nil {
 				var maxErr *http.MaxBytesError
 				if errors.As(cErr, &maxErr) {
 					writeJSON(w, http.StatusRequestEntityTooLarge, map[string]any{"error": "file exceeds 32 MiB single upload limit; use /artifacts/uploads for chunked upload"})
@@ -232,11 +246,6 @@ func (m *Manager) handleArtifactsRoot(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "disallowed mime type"})
 		return
 	}
-	if err := m.checkFreeDisk(0); err != nil {
-		writeJSON(w, http.StatusInsufficientStorage, map[string]any{"error": err.Error()})
-		return
-	}
-
 	id := "art_" + config.RandomHex(10)
 	finalPath := filepath.Join(cfg.ArtifactDir, "files", id+ext)
 	if err := os.Rename(tmpPath, finalPath); err != nil {
@@ -246,11 +255,6 @@ func (m *Manager) handleArtifactsRoot(w http.ResponseWriter, r *http.Request) {
 	tmpPath = ""
 	now := time.Now()
 	_ = os.Chtimes(finalPath, now, now)
-	if err := fsyncFile(finalPath); err != nil {
-		_ = os.Remove(finalPath)
-		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "failed to flush artifact"})
-		return
-	}
 	_ = syncDir(filepath.Dir(finalPath))
 
 	art := store.Artifact{
@@ -316,9 +320,17 @@ func (m *Manager) handleArtifactDownload(w http.ResponseWriter, r *http.Request)
 	sigOK := m.verifySig(id, r.URL.Query().Get("exp"), r.URL.Query().Get("sig"))
 	var principal auth.Principal
 	if !sigOK {
+		if m.guard.IsAuthBlocked(ip) {
+			writeJSON(w, http.StatusTooManyRequests, map[string]any{"error": "too many authentication failures"})
+			return
+		}
 		var authOK bool
 		principal, authOK = m.guard.Authenticate(r)
 		if !authOK {
+			if !m.guard.AllowAuthFailRate(ip, 15, 30) {
+				writeJSON(w, http.StatusTooManyRequests, map[string]any{"error": "too many authentication failures"})
+				return
+			}
 			writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "invalid or expired artifact signature"})
 			return
 		}
@@ -338,7 +350,7 @@ func (m *Manager) handleArtifactDownload(w http.ResponseWriter, r *http.Request)
 			return
 		}
 	}
-	if !sigOK && (!m.store.CanRoleAccessArtifact(art, principal.Role) || (principal.ScopedTaskID != "" && art.TaskID != principal.ScopedTaskID)) {
+	if !sigOK && (!m.store.CanRoleAccessArtifact(art, principal.Role) || (principal.ScopedTaskID != "" && !m.store.CanTaskAccessArtifact(art, principal.ScopedTaskID))) {
 		writeJSON(w, http.StatusForbidden, map[string]any{"error": "forbidden"})
 		return
 	}

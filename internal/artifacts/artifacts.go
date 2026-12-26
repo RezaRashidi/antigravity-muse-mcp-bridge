@@ -52,9 +52,10 @@ type Manager struct {
 	store  *store.Store
 	guard  *auth.Guard
 
-	diskMu      sync.Mutex
-	lockMu      sync.Mutex
-	uploadLocks map[string]*uploadLockEntry
+	diskMu        sync.Mutex
+	inFlightBytes atomic.Int64
+	lockMu        sync.Mutex
+	uploadLocks   map[string]*uploadLockEntry
 }
 
 // NewManager creates an artifact Manager and ensures storage directories exist.
@@ -110,9 +111,36 @@ func (m *Manager) lockUpload(id string) func() {
 	}
 }
 
+// reserveDisk atomically checks free disk space and accounts for in-flight single/stream uploads.
+func (m *Manager) reserveDisk(bytes int64) (func(), error) {
+	if bytes <= 0 {
+		return func() {}, nil
+	}
+	m.diskMu.Lock()
+	if err := m.checkFreeDiskLocked(bytes); err != nil {
+		m.diskMu.Unlock()
+		return nil, err
+	}
+	m.inFlightBytes.Add(bytes)
+	m.diskMu.Unlock()
+
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			m.inFlightBytes.Add(-bytes)
+		})
+	}, nil
+}
+
 // checkFreeDisk enforces MinFreeDiskBytes fail-closed on Unix while subtracting
-// unreceived bytes already reserved by concurrent active upload sessions.
+// unreceived bytes already reserved by concurrent active upload sessions and in-flight streams.
 func (m *Manager) checkFreeDisk(addBytes int64) error {
+	m.diskMu.Lock()
+	defer m.diskMu.Unlock()
+	return m.checkFreeDiskLocked(addBytes)
+}
+
+func (m *Manager) checkFreeDiskLocked(addBytes int64) error {
 	cfg := m.cfgNow()
 	if cfg.MinFreeDiskBytes <= 0 || runtime.GOOS == "windows" {
 		return nil
@@ -125,6 +153,7 @@ func (m *Manager) checkFreeDisk(addBytes int64) error {
 	if rErr != nil {
 		return fmt.Errorf("%w: unable to verify reserved upload space", store.ErrQuotaExceeded)
 	}
+	reserved += m.inFlightBytes.Load()
 	effectiveAvail := avail
 	if reserved > 0 {
 		if uint64(reserved) >= effectiveAvail {
@@ -223,18 +252,33 @@ func (m *Manager) SaveBytes(ownerRole, taskID, filename, mimeType string, data [
 	if !ok {
 		return nil, fmt.Errorf("disallowed mime type %q", mimeType)
 	}
-	if err := m.checkDiskQuota(int64(len(data))); err != nil {
+	releaseDisk, err := m.reserveDisk(int64(len(data)))
+	if err != nil {
 		return nil, err
+	}
+	defer releaseDisk()
+	if cfg.MaxArtifactDiskBytes > 0 {
+		used, qErr := m.store.TotalStorageBytes()
+		if qErr != nil {
+			return nil, fmt.Errorf("storage quota check failed")
+		}
+		if used+int64(len(data)) > cfg.MaxArtifactDiskBytes {
+			return nil, fmt.Errorf("%w (%d/%d bytes)", store.ErrQuotaExceeded, used, cfg.MaxArtifactDiskBytes)
+		}
 	}
 	id := "art_" + config.RandomHex(10)
 	tmpPath := filepath.Join(cfg.ArtifactDir, "tmp", "bytes_"+config.RandomHex(10)+".part")
 	finalPath := filepath.Join(cfg.ArtifactDir, "files", id+ext)
-	if err := os.WriteFile(tmpPath, data, 0o600); err != nil { // #nosec G304 -- internal generated path
+	dst, err := os.OpenFile(tmpPath, os.O_CREATE|os.O_WRONLY|os.O_EXCL, 0o600) // #nosec G304 -- internal generated path
+	if err != nil {
 		return nil, fmt.Errorf("write temp artifact: %w", err)
 	}
-	if err := fsyncFile(tmpPath); err != nil {
+	_, wErr := dst.Write(data)
+	syncErr := dst.Sync()
+	closeErr := dst.Close()
+	if wErr != nil || syncErr != nil || closeErr != nil {
 		_ = os.Remove(tmpPath)
-		return nil, fmt.Errorf("sync temp artifact: %w", err)
+		return nil, fmt.Errorf("sync temp artifact: %w", firstErr(wErr, syncErr, closeErr))
 	}
 	if err := os.Rename(tmpPath, finalPath); err != nil {
 		_ = os.Remove(tmpPath)
@@ -268,9 +312,11 @@ func (m *Manager) SaveReader(ownerRole, taskID, filename, mimeType string, r io.
 	if maxBytes <= 0 || maxBytes > cfg.MaxArtifactBytes {
 		maxBytes = cfg.MaxArtifactBytes
 	}
-	if err := m.checkFreeDisk(maxBytes); err != nil {
+	releaseDisk, err := m.reserveDisk(maxBytes)
+	if err != nil {
 		return nil, err
 	}
+	defer releaseDisk()
 	remainingQuota := int64(-1)
 	if cfg.MaxArtifactDiskBytes > 0 {
 		used, qErr := m.store.TotalStorageBytes()
@@ -300,15 +346,16 @@ func (m *Manager) SaveReader(ownerRole, taskID, filename, mimeType string, r io.
 	h := sha256.New()
 	sniff := &limitedCollector{max: sniffWindow}
 	written, copyErr := io.Copy(io.MultiWriter(dst, h, sniff), io.LimitReader(r, streamCap+1))
+	var syncErr error
+	if copyErr == nil && written > 0 && written <= maxBytes {
+		syncErr = dst.Sync()
+	}
 	closeErr := dst.Close()
-	if copyErr != nil || closeErr != nil || written == 0 || written > maxBytes {
+	if copyErr != nil || syncErr != nil || closeErr != nil || written == 0 || written > maxBytes {
 		return nil, fmt.Errorf("stream artifact failed")
 	}
 	if remainingQuota > 0 && written > remainingQuota {
 		return nil, store.ErrQuotaExceeded
-	}
-	if err := m.checkFreeDisk(0); err != nil {
-		return nil, err
 	}
 	normMIME, ext, ok := normalizeAllowedMIME(mimeType, sniff.buf)
 	if !ok || (imagesOnly && !strings.HasPrefix(normMIME, "image/")) {
@@ -322,10 +369,6 @@ func (m *Manager) SaveReader(ownerRole, taskID, filename, mimeType string, r io.
 	tmpPath = ""
 	now := time.Now()
 	_ = os.Chtimes(finalPath, now, now)
-	if err := fsyncFile(finalPath); err != nil {
-		_ = os.Remove(finalPath)
-		return nil, fmt.Errorf("flush artifact: %w", err)
-	}
 	_ = syncDir(filepath.Dir(finalPath))
 
 	art := store.Artifact{
@@ -349,6 +392,11 @@ func (m *Manager) SaveReader(ownerRole, taskID, filename, mimeType string, r io.
 
 // ValidateAccess verifies in batched indexed queries that every artifact ID exists and is accessible by role.
 func (m *Manager) ValidateAccess(ids []string, role string) error {
+	return m.ValidateAccessForTask(ids, role, "")
+}
+
+// ValidateAccessForTask additionally confines task-scoped tokens strictly to artifacts linked to scopedTaskID.
+func (m *Manager) ValidateAccessForTask(ids []string, role, scopedTaskID string) error {
 	clean := cleanIDList(ids)
 	if len(clean) == 0 {
 		return nil
@@ -357,7 +405,16 @@ func (m *Manager) ValidateAccess(ids []string, role string) error {
 	if err != nil {
 		return fmt.Errorf("validate artifacts: %w", err)
 	}
-	return m.store.CheckArtifactsAccess(arts, clean, role)
+	return m.store.CheckArtifactsAccessForTask(arts, clean, role, scopedTaskID)
+}
+
+func firstErr(errs ...error) error {
+	for _, err := range errs {
+		if err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // View builds a signed download view; local_path is strictly withheld from Muse.

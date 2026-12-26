@@ -139,6 +139,41 @@ func (s *Store) GetTask(id string) (*Task, error) {
 	return t, err
 }
 
+// TaskStatusRow is a lightweight status projection for wait_task_result polling.
+type TaskStatusRow struct {
+	ID       string
+	FromRole string
+	ToRole   string
+	Status   string
+}
+
+// GetTaskStatusesByIDs reads only role and status columns without loading multi-KB prompt/summary blobs.
+func (s *Store) GetTaskStatusesByIDs(ids []string) (map[string]TaskStatusRow, error) {
+	out := make(map[string]TaskStatusRow, len(ids))
+	if len(ids) == 0 {
+		return out, nil
+	}
+	placeholders := strings.TrimRight(strings.Repeat("?,", len(ids)), ",")
+	args := make([]any, len(ids))
+	for i, id := range ids {
+		args[i] = id
+	}
+	// #nosec G202 -- placeholder string contains only "?,..." tokens; values are bound parameters.
+	rows, err := s.rdb.Query(`SELECT id, from_role, to_role, status FROM tasks WHERE id IN (`+placeholders+`)`, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var r TaskStatusRow
+		if sErr := rows.Scan(&r.ID, &r.FromRole, &r.ToRole, &r.Status); sErr != nil {
+			return nil, sErr
+		}
+		out[r.ID] = r
+	}
+	return out, rows.Err()
+}
+
 // GetTasksByIDs loads up to len(ids) tasks in a single query.
 func (s *Store) GetTasksByIDs(ids []string) (map[string]*Task, error) {
 	out := make(map[string]*Task, len(ids))
@@ -257,28 +292,38 @@ func (s *Store) RequeueExpiredLeases(toRole string) (int64, error) {
 
 // RequeueExpiredLeasesWithConvs requeues expired running tasks and returns any stale AgyConversationIDs to cancel.
 func (s *Store) RequeueExpiredLeasesWithConvs(toRole string) ([]string, int64, error) {
+	_, convIDs, n, err := s.RequeueExpiredLeasesDetails(toRole)
+	return convIDs, n, err
+}
+
+// RequeueExpiredLeasesDetails requeues expired running tasks and returns both task IDs and stale AgyConversationIDs.
+func (s *Store) RequeueExpiredLeasesDetails(toRole string) ([]string, []string, int64, error) {
 	nowUnix := time.Now().Unix()
 	var exists int
 	if err := s.rdb.QueryRow(`SELECT 1 FROM tasks WHERE to_role=? AND status=? AND lease_expires_at > 0 AND lease_expires_at <= ? LIMIT 1`,
 		toRole, StatusRunning, nowUnix).Scan(&exists); errors.Is(err, sql.ErrNoRows) {
-		return nil, 0, nil
+		return nil, nil, 0, nil
 	}
 	tx, err := s.wdb.Begin()
 	if err != nil {
-		return nil, 0, err
+		return nil, nil, 0, err
 	}
 	defer func() { _ = tx.Rollback() }()
 
+	var taskIDs []string
 	var convIDs []string
-	rows, err := tx.Query(`SELECT agy_conversation_id FROM tasks WHERE to_role=? AND status=? AND lease_expires_at > 0 AND lease_expires_at <= ? AND agy_conversation_id != ''`,
+	rows, err := tx.Query(`SELECT id, agy_conversation_id FROM tasks WHERE to_role=? AND status=? AND lease_expires_at > 0 AND lease_expires_at <= ?`,
 		toRole, StatusRunning, nowUnix)
 	if err != nil {
-		return nil, 0, err
+		return nil, nil, 0, err
 	}
 	for rows.Next() {
-		var cid string
-		if rows.Scan(&cid) == nil && cid != "" {
-			convIDs = append(convIDs, cid)
+		var tid, cid string
+		if rows.Scan(&tid, &cid) == nil {
+			taskIDs = append(taskIDs, tid)
+			if cid != "" {
+				convIDs = append(convIDs, cid)
+			}
 		}
 	}
 	_ = rows.Close()
@@ -286,13 +331,13 @@ func (s *Store) RequeueExpiredLeasesWithConvs(toRole string) ([]string, int64, e
 	res, err := tx.Exec(`UPDATE tasks SET status=?, claimed_by='', lease_expires_at=0, agy_conversation_id='', updated_at=? WHERE to_role=? AND status=? AND lease_expires_at > 0 AND lease_expires_at <= ?`,
 		StatusQueued, nowRFC3339(), toRole, StatusRunning, nowUnix)
 	if err != nil {
-		return nil, 0, err
+		return nil, nil, 0, err
 	}
 	n, _ := res.RowsAffected()
 	if err := tx.Commit(); err != nil {
-		return nil, 0, err
+		return nil, nil, 0, err
 	}
-	return convIDs, n, nil
+	return taskIDs, convIDs, n, nil
 }
 
 // RequeueTask returns a running task to queued (e.g., on transient dispatch error).

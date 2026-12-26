@@ -113,8 +113,13 @@ func earlyChunk0Allowed(mimeType string, sniff []byte) bool {
 	}
 	det := detectMIME(sniff)
 	if det == "text/html" || strings.Contains(det, "image/svg") || strings.Contains(det, "javascript") ||
-		strings.Contains(det, "executable") || det == "application/x-elf" || det == "application/x-mach-binary" {
+		strings.Contains(det, "executable") || det == "application/x-elf" || det == "application/x-mach-binary" ||
+		det == "application/x-msdownload" {
 		return false
+	}
+	// Reject mismatched binary magic headers as soon as 32 bytes arrive (instead of waiting for 512B).
+	if len(sniff) >= 32 && base != "audio/aac" {
+		return matchesDetectedAndSafe(base, sniff)
 	}
 	return true
 }

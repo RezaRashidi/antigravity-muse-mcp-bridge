@@ -34,8 +34,16 @@ func (m *Manager) handleUploadInit(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusTooManyRequests, map[string]any{"error": "rate limit exceeded"})
 		return
 	}
+	if m.guard.IsAuthBlocked(ip) {
+		writeJSON(w, http.StatusTooManyRequests, map[string]any{"error": "too many authentication failures"})
+		return
+	}
 	p, ok := m.guard.Authenticate(r)
 	if !ok {
+		if !m.guard.AllowAuthFailRate(ip, 15, 30) {
+			writeJSON(w, http.StatusTooManyRequests, map[string]any{"error": "too many authentication failures"})
+			return
+		}
 		writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "unauthorized"})
 		return
 	}
@@ -93,7 +101,7 @@ func (m *Manager) handleUploadInit(w http.ResponseWriter, r *http.Request) {
 
 	// Serialize free-disk check + reservation insert so concurrent uploads cannot oversubscribe the filesystem.
 	m.diskMu.Lock()
-	diskErr := m.checkFreeDisk(in.TotalSize)
+	diskErr := m.checkFreeDiskLocked(in.TotalSize)
 	var createErr error
 	if diskErr == nil {
 		createErr = m.store.CreateUploadAtomic(u, maxActiveUploadsRole, cfg.MaxArtifactDiskBytes)
@@ -138,8 +146,16 @@ func (m *Manager) handleUploadByID(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusTooManyRequests, map[string]any{"error": "rate limit exceeded"})
 		return
 	}
+	if m.guard.IsAuthBlocked(ip) {
+		writeJSON(w, http.StatusTooManyRequests, map[string]any{"error": "too many authentication failures"})
+		return
+	}
 	p, ok := m.guard.Authenticate(r)
 	if !ok {
+		if !m.guard.AllowAuthFailRate(ip, 15, 30) {
+			writeJSON(w, http.StatusTooManyRequests, map[string]any{"error": "too many authentication failures"})
+			return
+		}
 		writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "unauthorized"})
 		return
 	}
@@ -326,8 +342,6 @@ func (m *Manager) handleUploadComplete(w http.ResponseWriter, r *http.Request, p
 		return
 	}
 	cfg := m.cfgNow()
-	rc := http.NewResponseController(w)
-	_ = rc.SetWriteDeadline(time.Now().Add(15 * time.Second))
 
 	srcDir := filepath.Clean(filepath.Dir(u.TempPath))
 	srcRoot, err := os.OpenRoot(srcDir)
@@ -383,14 +397,18 @@ func (m *Manager) handleUploadComplete(w http.ResponseWriter, r *http.Request, p
 	_ = f.Close()
 
 	if u.ExpectedSHA256 != "" && !strings.EqualFold(actualSHA, u.ExpectedSHA256) {
-		_ = os.Remove(u.TempPath)
+		if err := m.removeManagedFile("tmp", u.TempPath); errors.Is(err, os.ErrPermission) {
+			_ = m.removeManagedFile("files", u.TempPath)
+		}
 		_ = m.store.DeleteUpload(u.ID)
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "sha256 mismatch", "actual": actualSHA})
 		return
 	}
 	normMIME, ext, okMIME := normalizeAllowedMIME(u.MimeType, headBuf[:hn])
 	if !okMIME {
-		_ = os.Remove(u.TempPath)
+		if err := m.removeManagedFile("tmp", u.TempPath); errors.Is(err, os.ErrPermission) {
+			_ = m.removeManagedFile("files", u.TempPath)
+		}
 		_ = m.store.DeleteUpload(u.ID)
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "content failed MIME validation"})
 		return
@@ -443,5 +461,7 @@ func (m *Manager) handleUploadComplete(w http.ResponseWriter, r *http.Request, p
 	}
 	view := m.View(&art, p.Role)
 	m.store.LogAudit(p.Role, p.TokenID, m.guard.ClientIP(r), "artifact_complete", u.TaskID, "ok", artID)
+	rc := http.NewResponseController(w)
+	_ = rc.SetWriteDeadline(time.Now().Add(15 * time.Second))
 	writeJSON(w, http.StatusCreated, view)
 }

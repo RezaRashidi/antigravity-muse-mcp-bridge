@@ -58,21 +58,31 @@ func (b *Bridge) drainPendingCancels(ctx context.Context) {
 	}
 }
 
-// RunScheduler dispatches queued Antigravity tasks concurrently and runs watchdog/cancel retries on separate ticks.
+// RunScheduler dispatches queued Antigravity tasks concurrently and runs watchdog/cancel retries in a dedicated goroutine.
 func (b *Bridge) RunScheduler(ctx context.Context) {
 	defer b.dispatchWG.Wait()
+	b.dispatchWG.Add(1)
+	go func() {
+		defer b.dispatchWG.Done()
+		watchTick := time.NewTicker(5 * time.Second)
+		defer watchTick.Stop()
+		for {
+			b.drainPendingCancels(ctx)
+			b.watchRunning(ctx)
+			select {
+			case <-ctx.Done():
+				return
+			case <-watchTick.C:
+			}
+		}
+	}()
+
 	tick := time.NewTicker(5 * time.Second)
 	defer tick.Stop()
 	wakeCh, unsub := b.store.Subscribe(config.RoleAntigravity)
 	defer unsub()
-	var lastWatch time.Time
 	for {
 		b.drainQueuedAsync(ctx)
-		if time.Since(lastWatch) >= 5*time.Second {
-			b.drainPendingCancels(ctx)
-			b.watchRunning(ctx)
-			lastWatch = time.Now()
-		}
 		select {
 		case <-ctx.Done():
 			return
@@ -83,7 +93,12 @@ func (b *Bridge) RunScheduler(ctx context.Context) {
 }
 
 func (b *Bridge) drainQueuedAsync(ctx context.Context) {
-	if staleConvs, _, err := b.store.RequeueExpiredLeasesWithConvs(config.RoleAntigravity); err == nil {
+	if taskIDs, staleConvs, _, err := b.store.RequeueExpiredLeasesDetails(config.RoleAntigravity); err == nil {
+		if b.guard != nil {
+			for _, tid := range taskIDs {
+				b.guard.InvalidateTaskCache(tid)
+			}
+		}
 		for _, cid := range staleConvs {
 			b.EnqueueCancel(cid)
 		}
@@ -108,7 +123,12 @@ func (b *Bridge) drainQueuedAsync(ctx context.Context) {
 
 // drainQueued executes claim and dispatch synchronously (used by deterministic unit tests).
 func (b *Bridge) drainQueued(ctx context.Context) {
-	if staleConvs, _, err := b.store.RequeueExpiredLeasesWithConvs(config.RoleAntigravity); err == nil {
+	if taskIDs, staleConvs, _, err := b.store.RequeueExpiredLeasesDetails(config.RoleAntigravity); err == nil {
+		if b.guard != nil {
+			for _, tid := range taskIDs {
+				b.guard.InvalidateTaskCache(tid)
+			}
+		}
 		for _, cid := range staleConvs {
 			cCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 			if err := b.CancelConversation(cCtx, cid); err != nil {
@@ -215,13 +235,13 @@ func (b *Bridge) dispatchTask(ctx context.Context, t *store.Task) error {
 		return fmt.Errorf("unexpected CreateConversation response")
 	}
 	updated, err := b.store.SetAgyConversationIfRunning(t.ID, resp.Conversation.ID)
-	if err != nil {
-		_ = b.CancelConversation(ctx, resp.Conversation.ID)
+	if err != nil || !updated {
+		cCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		if cErr := b.CancelConversation(cCtx, resp.Conversation.ID); cErr != nil {
+			b.EnqueueCancel(resp.Conversation.ID)
+		}
+		cancel()
 		return err
-	}
-	if !updated {
-		_ = b.CancelConversation(ctx, resp.Conversation.ID)
-		return nil
 	}
 	// Archive superseded conversation only after replacement conversation is created and bound.
 	if prevConvID != "" && prevConvID != resp.Conversation.ID {

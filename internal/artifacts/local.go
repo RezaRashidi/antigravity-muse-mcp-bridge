@@ -123,8 +123,19 @@ func (m *Manager) saveConfinedFile(ownerRole, taskID, localPath, filename, mimeT
 	if st.Size() <= 0 || st.Size() > cfg.MaxArtifactBytes {
 		return nil, fmt.Errorf("file size must be 1..%d bytes", cfg.MaxArtifactBytes)
 	}
-	if err := m.checkDiskQuota(st.Size()); err != nil {
+	releaseDisk, err := m.reserveDisk(st.Size())
+	if err != nil {
 		return nil, err
+	}
+	defer releaseDisk()
+	if cfg.MaxArtifactDiskBytes > 0 {
+		used, qErr := m.store.TotalStorageBytes()
+		if qErr != nil {
+			return nil, fmt.Errorf("storage quota check failed")
+		}
+		if used+st.Size() > cfg.MaxArtifactDiskBytes {
+			return nil, fmt.Errorf("%w (%d/%d bytes)", store.ErrQuotaExceeded, used, cfg.MaxArtifactDiskBytes)
+		}
 	}
 
 	headBuf := make([]byte, sniffWindow)
@@ -161,11 +172,12 @@ func (m *Manager) saveConfinedFile(ownerRole, taskID, localPath, filename, mimeT
 
 	h := sha256.New()
 	written, copyErr := io.Copy(io.MultiWriter(dst, h), io.LimitReader(src, cfg.MaxArtifactBytes+1))
-	closeErr := dst.Close()
-	if copyErr != nil || closeErr != nil || written == 0 || written > cfg.MaxArtifactBytes {
-		return nil, fmt.Errorf("copy artifact failed")
+	var syncErr error
+	if copyErr == nil && written > 0 && written <= cfg.MaxArtifactBytes {
+		syncErr = dst.Sync()
 	}
-	if err := fsyncFile(tmpPath); err != nil {
+	closeErr := dst.Close()
+	if copyErr != nil || syncErr != nil || closeErr != nil || written == 0 || written > cfg.MaxArtifactBytes {
 		return nil, fmt.Errorf("flush artifact failed")
 	}
 	if err := os.Rename(tmpPath, finalPath); err != nil {

@@ -55,4 +55,10 @@ func TestClaimExcludingAndAsyncAuditFlush(t *testing.T) {
 	if err != nil || reclaimed == nil || reclaimed.ID != t2.ID || reclaimed.AgyConversationID != "" {
 		t.Fatalf("expected reclaimed t2 with cleared convID, got %+v err=%v", reclaimed, err)
 	}
+
+	// Lightweight status projection returns accurate roles/status.
+	stMap, err := st.GetTaskStatusesByIDs([]string{t1.ID, t2.ID})
+	if err != nil || stMap[t1.ID].Status != StatusQueued || stMap[t2.ID].Status != StatusRunning {
+		t.Fatalf("unexpected GetTaskStatusesByIDs result: %+v err=%v", stMap, err)
+	}
 }

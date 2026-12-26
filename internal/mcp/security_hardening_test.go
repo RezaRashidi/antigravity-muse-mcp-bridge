@@ -836,4 +836,53 @@ func TestRound2SecurityAndReliabilityFixes(t *testing.T) {
 	if d, isErr := decodeToolResult(t, eOwn); isErr {
 		t.Fatalf("ephemeral task token should read its own task, got %v", d)
 	}
+
+	// Round-5: Scoped task token MUST NOT attach another task's artifact via post_task_message or deliver_result,
+	// yet MUST be allowed to download an input artifact attached to its own task via task_artifacts.
+	artOther, err := h.art.SaveBytes(config.RoleMuse, tOther.ID, "other.txt", "text/plain", []byte("other secret"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, eExfilMsg := h.callMCP(t, ephemTok, "", "", map[string]any{
+		"jsonrpc": "2.0", "id": 223, "method": "tools/call",
+		"params": map[string]any{"name": "post_task_message", "arguments": map[string]any{"task_id": tkRun.ID, "text": "x", "artifact_ids": []string{artOther.ID}}},
+	})
+	if _, isErr := decodeToolResult(t, eExfilMsg); !isErr {
+		t.Fatal("scoped token must NOT attach another task's artifact via post_task_message")
+	}
+	_, eExfilDel := h.callMCP(t, ephemTok, "", "", map[string]any{
+		"jsonrpc": "2.0", "id": 224, "method": "tools/call",
+		"params": map[string]any{"name": "deliver_result", "arguments": map[string]any{"task_id": tkRun.ID, "status": "done", "summary": "x", "artifact_ids": []string{artOther.ID}}},
+	})
+	if _, isErr := decodeToolResult(t, eExfilDel); !isErr {
+		t.Fatal("scoped token must NOT exfiltrate another task's artifact via deliver_result")
+	}
+	artLinked, err := h.art.SaveBytes(config.RoleMuse, "", "linked-input.txt", "text/plain", []byte("input for own task"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	tLinked, _, err := h.store.CreateTask(store.CreateTaskInput{
+		FromRole: config.RoleMuse, ToRole: config.RoleAntigravity, Kind: "general", Prompt: "linked art",
+		ArtifactIDs: []string{artLinked.ID},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 3; i++ {
+		cl, _ := h.store.ClaimNextQueuedTask(config.RoleAntigravity, "agy-bridge", 180)
+		if cl == nil || cl.ID == tLinked.ID {
+			break
+		}
+	}
+	linkedTok := ephemGuard.MintTaskToken(tLinked.ID, 5*time.Minute)
+	dlLinked, _ := http.NewRequest(http.MethodGet, h.ts.URL+"/artifacts/"+artLinked.ID, nil)
+	dlLinked.Header.Set("Authorization", "Bearer "+linkedTok)
+	dlLinkedResp, err := http.DefaultClient.Do(dlLinked)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dlLinkedResp.Body.Close()
+	if dlLinkedResp.StatusCode != http.StatusOK {
+		t.Fatalf("scoped token should download input artifact linked via task_artifacts, got %d", dlLinkedResp.StatusCode)
+	}
 }

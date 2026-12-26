@@ -168,7 +168,7 @@ func (s *Server) toolPostMessage(ctx context.Context, req *sdkmcp.CallToolReques
 	if p.Role != config.RoleAdmin && existing.FromRole != p.Role && existing.ToRole != p.Role {
 		return toolErr("task not found")
 	}
-	if err := s.art.ValidateAccess(in.ArtifactIDs, p.Role); err != nil {
+	if err := s.art.ValidateAccessForTask(in.ArtifactIDs, p.Role, p.ScopedTaskID); err != nil {
 		return toolErr(err.Error())
 	}
 	msg, err := s.store.AddMessage(existing.ID, p.Role, strings.TrimSpace(in.Text), in.ArtifactIDs)
@@ -263,7 +263,7 @@ func (s *Server) toolDeliverResult(ctx context.Context, req *sdkmcp.CallToolRequ
 			return toolErr("invalid git_branch format")
 		}
 	}
-	if err := s.art.ValidateAccess(in.ArtifactIDs, p.Role); err != nil {
+	if err := s.art.ValidateAccessForTask(in.ArtifactIDs, p.Role, p.ScopedTaskID); err != nil {
 		return toolErr(err.Error())
 	}
 	t, changed, err := s.store.DeliverResultWithChanged(in.TaskID, p.Role, strings.ToLower(strings.TrimSpace(in.Status)), strings.TrimSpace(in.Summary), in.ArtifactIDs, branch, in.Metadata)

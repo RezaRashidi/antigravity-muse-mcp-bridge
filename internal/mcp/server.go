@@ -61,7 +61,7 @@ type Server struct {
 	guard   *auth.Guard
 	art     *artifacts.Manager
 	agy     *agy.Bridge
-	servers map[string]*sdkmcp.Server
+	srvPtr  atomic.Pointer[map[string]*sdkmcp.Server]
 	handler http.Handler
 	reqSem  chan struct{}
 	bgMu    sync.RWMutex
@@ -104,17 +104,8 @@ func (w *sessionHeaderWriter) Write(p []byte) (int, error) {
 	return w.ResponseWriter.Write(p)
 }
 
-// NewServer constructs an MCP Streamable HTTP server with immutable per-role SDK server instances.
-func NewServer(cfg *config.Config, st *store.Store, guard *auth.Guard, art *artifacts.Manager, bridge *agy.Bridge) *Server {
-	s := &Server{
-		store:   st,
-		guard:   guard,
-		art:     art,
-		agy:     bridge,
-		servers: make(map[string]*sdkmcp.Server, 3),
-		reqSem:  make(chan struct{}, maxConcurrentMCP),
-	}
-	s.cfgPtr.Store(cfg)
+func (s *Server) buildRoleServers() map[string]*sdkmcp.Server {
+	servers := make(map[string]*sdkmcp.Server, 3)
 	for _, role := range []string{config.RoleMuse, config.RoleAntigravity, config.RoleAdmin} {
 		srv := sdkmcp.NewServer(&sdkmcp.Implementation{
 			Name:    "agy-muse-mcp",
@@ -125,11 +116,26 @@ func NewServer(cfg *config.Config, st *store.Store, guard *auth.Guard, art *arti
 			SupportedProtocolVersions: allowedProtocolVersions,
 		})
 		s.registerToolsForRole(srv, role)
-		s.servers[role] = srv
+		servers[role] = srv
 	}
+	return servers
+}
+
+// NewServer constructs an MCP Streamable HTTP server with immutable per-role SDK server instances.
+func NewServer(cfg *config.Config, st *store.Store, guard *auth.Guard, art *artifacts.Manager, bridge *agy.Bridge) *Server {
+	s := &Server{
+		store:  st,
+		guard:  guard,
+		art:    art,
+		agy:    bridge,
+		reqSem: make(chan struct{}, maxConcurrentMCP),
+	}
+	s.cfgPtr.Store(cfg)
+	srvs := s.buildRoleServers()
+	s.srvPtr.Store(&srvs)
 	s.handler = sdkmcp.NewStreamableHTTPHandler(func(r *http.Request) *sdkmcp.Server {
 		p, _ := r.Context().Value(ctxKeyPrincipal).(auth.Principal)
-		return s.servers[p.Role]
+		return (*s.srvPtr.Load())[p.Role]
 	}, &sdkmcp.StreamableHTTPOptions{
 		Stateless:    true,
 		JSONResponse: true,
@@ -144,10 +150,16 @@ func (s *Server) cfgNow() *config.Config {
 	return s.cfgPtr.Load()
 }
 
-// UpdateConfig atomically swaps the live runtime configuration snapshot.
+// UpdateConfig atomically swaps the live runtime configuration snapshot and rebuilds tool schemas if URLs/paths changed.
 func (s *Server) UpdateConfig(cfg *config.Config) {
-	if cfg != nil {
-		s.cfgPtr.Store(cfg)
+	if cfg == nil {
+		return
+	}
+	old := s.cfgPtr.Load()
+	s.cfgPtr.Store(cfg)
+	if old == nil || old.PublicURL != cfg.PublicURL || old.AntigravityHome != cfg.AntigravityHome {
+		srvs := s.buildRoleServers()
+		s.srvPtr.Store(&srvs)
 	}
 }
 
@@ -235,6 +247,10 @@ func (s *Server) handleMCP(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusMethodNotAllowed)
 		return
 	}
+	if s.guard.IsAuthBlocked(ip) {
+		writeRPCErrorHTTP(w, http.StatusTooManyRequests, nil, -32002, "too many authentication failures")
+		return
+	}
 	p, ok := s.guard.Authenticate(r)
 	if !ok {
 		if !s.guard.AllowAuthFailRate(ip, 15, 30) || !s.guard.AllowIPRate(ip, "mcp_unauth_ip", 60, 120) {
@@ -276,9 +292,16 @@ func (s *Server) handleMCP(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Mcp-Session-Id", sid)
 	}
 
+	semReleased := false
+	releaseSem := func() {
+		if !semReleased {
+			semReleased = true
+			<-s.reqSem
+		}
+	}
 	select {
 	case s.reqSem <- struct{}{}:
-		defer func() { <-s.reqSem }()
+		defer releaseSem()
 	default:
 		writeRPCErrorHTTP(w, http.StatusServiceUnavailable, nil, -32002, "server busy")
 		return
@@ -298,6 +321,9 @@ func (s *Server) handleMCP(w http.ResponseWriter, r *http.Request) {
 		ID      json.RawMessage `json:"id"`
 		JSONRPC string          `json:"jsonrpc"`
 		Method  string          `json:"method"`
+		Params  struct {
+			Name string `json:"name"`
+		} `json:"params"`
 	}
 	// Single-pass json.Unmarshal rejects both syntax errors and trailing non-whitespace tokens.
 	if err := json.Unmarshal(raw, &env); err != nil {
@@ -307,6 +333,10 @@ func (s *Server) handleMCP(w http.ResponseWriter, r *http.Request) {
 	if env.JSONRPC != "" && env.JSONRPC != "2.0" {
 		writeRPCErrorHTTP(w, http.StatusBadRequest, env.ID, -32600, "jsonrpc must be 2.0")
 		return
+	}
+	// Release reqSem before entering 25s long-polls so concurrent waits can never deadlock deliver_result/cancel_task.
+	if env.Method == "tools/call" && (env.Params.Name == "wait_for_task" || env.Params.Name == "wait_task_result") {
+		releaseSem()
 	}
 	pendingSID := ""
 	trimmedID := bytes.TrimSpace(env.ID)

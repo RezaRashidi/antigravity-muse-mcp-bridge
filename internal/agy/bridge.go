@@ -67,15 +67,16 @@ type asyncScanCache struct {
 
 // Bridge manages Antigravity task dispatch, concurrency cap, watchdog, cancel retries, and direct media calls.
 type Bridge struct {
-	cfgPtr   atomic.Pointer[config.Config]
-	store    *store.Store
-	art      *artifacts.Manager
-	guard    *auth.Guard
-	lsClient *http.Client
-	lsErr    error
-	dmClient *http.Client
-	dmErr    error
-	imgSem   chan struct{}
+	cfgPtr      atomic.Pointer[config.Config]
+	store       *store.Store
+	art         *artifacts.Manager
+	guard       *auth.Guard
+	lsClientPtr atomic.Pointer[http.Client]
+	dmClientPtr atomic.Pointer[http.Client]
+	lsClient    *http.Client // kept for direct tests inspecting redirect policy
+	lsErrPtr    atomic.Pointer[error]
+	dmErrPtr    atomic.Pointer[error]
+	imgSem      chan struct{}
 
 	discoverMu     sync.Mutex
 	mu             sync.Mutex
@@ -107,10 +108,8 @@ func loadTLSBundle(path string, label string) (*x509.CertPool, error) {
 	return pool, nil
 }
 
-// NewBridge initializes the local Antigravity bridge reusing the shared auth.Guard.
-func NewBridge(cfg *config.Config, st *store.Store, art *artifacts.Manager, guard *auth.Guard) *Bridge {
+func buildHTTPClients(cfg *config.Config) (lsClient *http.Client, lsErr error, dmClient *http.Client, dmErr error) {
 	lsTLS := &tls.Config{MinVersion: tls.VersionTLS12, InsecureSkipVerify: true} // #nosec G402 -- loopback-only unless language_server_ca_file is configured
-	var lsErr error
 	if caPath := strings.TrimSpace(cfg.LanguageServerCAFile); caPath != "" {
 		pool, err := loadTLSBundle(caPath, "language_server_ca_file")
 		if err != nil {
@@ -121,7 +120,7 @@ func NewBridge(cfg *config.Config, st *store.Store, art *artifacts.Manager, guar
 			lsTLS.InsecureSkipVerify = false
 		}
 	}
-	lsClient := &http.Client{
+	lsClient = &http.Client{
 		Timeout:       20 * time.Second,
 		CheckRedirect: noRedirect,
 		Transport: &http.Transport{
@@ -132,7 +131,6 @@ func NewBridge(cfg *config.Config, st *store.Store, art *artifacts.Manager, guar
 	}
 
 	dmTLS := &tls.Config{MinVersion: tls.VersionTLS12}
-	var dmErr error
 	if caPath := strings.TrimSpace(cfg.DaemonCAFile); caPath != "" {
 		pool, err := loadTLSBundle(caPath, "daemon_ca_file")
 		if err != nil {
@@ -141,7 +139,7 @@ func NewBridge(cfg *config.Config, st *store.Store, art *artifacts.Manager, guar
 			dmTLS.RootCAs = pool
 		}
 	}
-	dmClient := &http.Client{
+	dmClient = &http.Client{
 		Timeout:       28 * time.Second,
 		CheckRedirect: noRedirect,
 		Transport: &http.Transport{
@@ -150,6 +148,12 @@ func NewBridge(cfg *config.Config, st *store.Store, art *artifacts.Manager, guar
 			TLSClientConfig:     dmTLS,
 		},
 	}
+	return lsClient, lsErr, dmClient, dmErr
+}
+
+// NewBridge initializes the local Antigravity bridge reusing the shared auth.Guard.
+func NewBridge(cfg *config.Config, st *store.Store, art *artifacts.Manager, guard *auth.Guard) *Bridge {
+	lsClient, lsErr, dmClient, dmErr := buildHTTPClients(cfg)
 	if guard == nil {
 		guard = auth.NewGuard(cfg)
 	}
@@ -158,9 +162,6 @@ func NewBridge(cfg *config.Config, st *store.Store, art *artifacts.Manager, guar
 		art:            art,
 		guard:          guard,
 		lsClient:       lsClient,
-		lsErr:          lsErr,
-		dmClient:       dmClient,
-		dmErr:          dmErr,
 		imgSem:         make(chan struct{}, 2),
 		idleSeen:       map[string]time.Time{},
 		asyncCache:     map[string]asyncScanCache{},
@@ -168,6 +169,10 @@ func NewBridge(cfg *config.Config, st *store.Store, art *artifacts.Manager, guar
 		retryBaseDelay: defaultDispatchRetryBase,
 	}
 	b.cfgPtr.Store(cfg)
+	b.lsClientPtr.Store(lsClient)
+	b.dmClientPtr.Store(dmClient)
+	b.lsErrPtr.Store(&lsErr)
+	b.dmErrPtr.Store(&dmErr)
 	return b
 }
 
@@ -175,10 +180,19 @@ func (b *Bridge) cfgNow() *config.Config {
 	return b.cfgPtr.Load()
 }
 
-// UpdateConfig atomically swaps the live runtime configuration snapshot.
+// UpdateConfig atomically swaps the live runtime configuration snapshot and rebuilds TLS clients when CA paths change.
 func (b *Bridge) UpdateConfig(cfg *config.Config) {
-	if cfg != nil {
-		b.cfgPtr.Store(cfg)
+	if cfg == nil {
+		return
+	}
+	old := b.cfgPtr.Load()
+	b.cfgPtr.Store(cfg)
+	if old == nil || old.DaemonCAFile != cfg.DaemonCAFile || old.LanguageServerCAFile != cfg.LanguageServerCAFile {
+		lsClient, lsErr, dmClient, dmErr := buildHTTPClients(cfg)
+		b.lsClientPtr.Store(lsClient)
+		b.dmClientPtr.Store(dmClient)
+		b.lsErrPtr.Store(&lsErr)
+		b.dmErrPtr.Store(&dmErr)
 	}
 }
 
@@ -286,8 +300,10 @@ func (b *Bridge) callLS(ctx context.Context, ep LSEndpoint, path string, body an
 	if !isLoopbackURL(ep.BaseURL) {
 		return nil, fmt.Errorf("refusing non-loopback language_server URL")
 	}
-	if strings.HasPrefix(strings.ToLower(ep.BaseURL), "https://") && b.lsErr != nil {
-		return nil, b.lsErr
+	if strings.HasPrefix(strings.ToLower(ep.BaseURL), "https://") {
+		if errPtr := b.lsErrPtr.Load(); errPtr != nil && *errPtr != nil {
+			return nil, *errPtr
+		}
 	}
 	raw, err := json.Marshal(body)
 	if err != nil {
@@ -300,7 +316,7 @@ func (b *Bridge) callLS(ctx context.Context, ep LSEndpoint, path string, body an
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Connect-Protocol-Version", "1")
 	req.Header.Set("x-antigravity-csrf-token", ep.CSRFToken)
-	resp, err := b.lsClient.Do(req)
+	resp, err := b.lsClientPtr.Load().Do(req)
 	if err != nil {
 		b.invalidateLS()
 		return nil, err

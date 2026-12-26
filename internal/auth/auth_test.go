@@ -4,6 +4,8 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -110,5 +112,25 @@ func TestHostCheckAndAuthFailIsolationAndTaskTokens(t *testing.T) {
 
 	if got := Redact(`{"csrfToken":"supersecret123"}`); got != `{[REDACTED]}` {
 		t.Fatalf("JSON csrfToken was not redacted: %q", got)
+	}
+
+	// 5. IsAuthBlocked activates immediately after lockout; concurrent allowLRU enforces exact burst.
+	if !g.IsAuthBlocked("203.0.113.55") {
+		t.Fatal("locked-out IP must report IsAuthBlocked=true")
+	}
+	var passed atomic.Int32
+	var wg sync.WaitGroup
+	for i := 0; i < 40; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if g.AllowIPRate("198.51.100.77", "race", 3, 0.001) {
+				passed.Add(1)
+			}
+		}()
+	}
+	wg.Wait()
+	if passed.Load() > 3 {
+		t.Fatalf("concurrent allowLRU burst race allowed %d requests (expected <= 3)", passed.Load())
 	}
 }

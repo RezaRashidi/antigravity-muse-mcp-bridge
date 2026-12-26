@@ -25,8 +25,10 @@ func (b *Bridge) GenerateImage(ctx context.Context, ownerRole, prompt, aspectRat
 	if !isLoopbackURL(cfg.DaemonURL) {
 		return nil, fmt.Errorf("refusing non-loopback daemon_url")
 	}
-	if strings.HasPrefix(strings.ToLower(cfg.DaemonURL), "https://") && b.dmErr != nil {
-		return nil, b.dmErr
+	if strings.HasPrefix(strings.ToLower(cfg.DaemonURL), "https://") {
+		if errPtr := b.dmErrPtr.Load(); errPtr != nil && *errPtr != nil {
+			return nil, *errPtr
+		}
 	}
 	// Bound concurrent image generations so peak JSON/base64 memory stays well below MemoryMax.
 	select {
@@ -48,7 +50,7 @@ func (b *Bridge) GenerateImage(ctx context.Context, ownerRole, prompt, aspectRat
 		return nil, err
 	}
 	req.Header.Set("Content-Type", "application/json")
-	resp, err := b.dmClient.Do(req)
+	resp, err := b.dmClientPtr.Load().Do(req)
 	if err != nil {
 		return nil, fmt.Errorf("daemon media request failed: %w", err)
 	}

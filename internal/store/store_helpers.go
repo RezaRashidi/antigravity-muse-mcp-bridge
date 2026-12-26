@@ -173,6 +173,36 @@ func (s *Store) CanRoleAccessArtifact(a *Artifact, role string) bool {
 	return err == nil && ok == 1
 }
 
+// CanTaskAccessArtifact reports whether an artifact belongs to taskID or is linked to taskID via task_artifacts.
+func (s *Store) CanTaskAccessArtifact(a *Artifact, taskID string) bool {
+	if a == nil || taskID == "" {
+		return false
+	}
+	if a.TaskID == taskID {
+		return true
+	}
+	var ok int
+	err := s.rdb.QueryRow(`SELECT 1 FROM task_artifacts WHERE artifact_id=? AND task_id=? LIMIT 1`, a.ID, taskID).Scan(&ok)
+	return err == nil && ok == 1
+}
+
+// CheckArtifactsAccessForTask strictly confines task-scoped tokens to artifacts linked to scopedTaskID.
+func (s *Store) CheckArtifactsAccessForTask(arts map[string]*Artifact, ids []string, role, scopedTaskID string) error {
+	if scopedTaskID == "" {
+		return s.CheckArtifactsAccess(arts, ids, role)
+	}
+	for _, id := range ids {
+		a := arts[id]
+		if a == nil {
+			return fmt.Errorf("artifact %q not found", id)
+		}
+		if !s.CanTaskAccessArtifact(a, scopedTaskID) {
+			return fmt.Errorf("forbidden artifact %q", id)
+		}
+	}
+	return nil
+}
+
 // CheckArtifactsAccess verifies in batched indexed queries that every artifact exists and role can access it.
 func (s *Store) CheckArtifactsAccess(arts map[string]*Artifact, ids []string, role string) error {
 	for _, id := range ids {

@@ -15,8 +15,8 @@ import (
 const (
 	idleFallbackNormal   = 30 * time.Second
 	idleFallbackAsync    = 180 * time.Second
-	maxBrainScanEntries  = 500
-	maxBrainScanSubdirs  = 20
+	maxBrainScanEntries  = 100
+	maxBrainScanSubdirs  = 5
 	maxRunningWatchLimit = 500
 )
 

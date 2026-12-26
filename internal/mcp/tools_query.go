@@ -196,20 +196,24 @@ func (s *Server) toolWaitTaskResult(ctx context.Context, req *sdkmcp.CallToolReq
 	defer extPoll.Stop()
 
 	checkReady := func() (*store.Task, string) {
-		tasksByID, err := s.store.GetTasksByIDs(ids)
+		rows, err := s.store.GetTaskStatusesByIDs(ids)
 		if err != nil {
 			return nil, err.Error()
 		}
 		for _, tid := range ids {
-			t, exists := tasksByID[tid]
+			r, exists := rows[tid]
 			if !exists {
 				return nil, "task not found"
 			}
-			if p.Role != config.RoleAdmin && t.FromRole != p.Role && t.ToRole != p.Role {
+			if p.Role != config.RoleAdmin && r.FromRole != p.Role && r.ToRole != p.Role {
 				return nil, "task not found"
 			}
-			if isTaskResultReady(t.Status) {
-				return t, ""
+			if isTaskResultReady(r.Status) {
+				full, gErr := s.store.GetTask(tid)
+				if gErr != nil {
+					return nil, gErr.Error()
+				}
+				return full, ""
 			}
 		}
 		return nil, ""

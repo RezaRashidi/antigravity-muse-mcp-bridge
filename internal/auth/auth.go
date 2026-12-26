@@ -28,6 +28,7 @@ const (
 	maxTokenBuckets    = 1024
 	maxTaskActiveCache = 1024
 	taskActiveCacheTTL = 5 * time.Second
+	authBlockDuration  = 60 * time.Second
 )
 
 var reSafeTaskID = regexp.MustCompile(`^[A-Za-z0-9_-]{1,128}$`)
@@ -73,9 +74,11 @@ type Guard struct {
 	tokenMu sync.RWMutex
 	tokens  []hashedToken
 
-	tokBuckets      *lru.Cache[string, *rate.Limiter]
-	ipBuckets       *lru.Cache[string, *rate.Limiter]
-	authFailBuckets *lru.Cache[string, *rate.Limiter]
+	rateMu           sync.Mutex
+	tokBuckets       *lru.Cache[string, *rate.Limiter]
+	ipBuckets        *lru.Cache[string, *rate.Limiter]
+	authFailBuckets  *lru.Cache[string, *rate.Limiter]
+	authBlockedUntil *lru.Cache[string, time.Time]
 
 	waitMu          sync.Mutex
 	waitConcurrency map[string]int
@@ -117,14 +120,16 @@ func NewGuard(cfg *config.Config) *Guard {
 	tokCache, _ := lru.New[string, *rate.Limiter](maxTokenBuckets)
 	ipCache, _ := lru.New[string, *rate.Limiter](maxIPBuckets)
 	afCache, _ := lru.New[string, *rate.Limiter](maxAuthFailBuckets)
+	blkCache, _ := lru.New[string, time.Time](maxAuthFailBuckets)
 	actCache, _ := lru.New[string, taskActiveEntry](maxTaskActiveCache)
 	g := &Guard{
-		tokens:          compileTokens(cfg.Tokens),
-		tokBuckets:      tokCache,
-		ipBuckets:       ipCache,
-		authFailBuckets: afCache,
-		taskActiveCache: actCache,
-		waitConcurrency: map[string]int{},
+		tokens:           compileTokens(cfg.Tokens),
+		tokBuckets:       tokCache,
+		ipBuckets:        ipCache,
+		authFailBuckets:  afCache,
+		authBlockedUntil: blkCache,
+		taskActiveCache:  actCache,
+		waitConcurrency:  map[string]int{},
 	}
 	g.policy.Store(buildOriginPolicy(cfg))
 	g.signState.Store(buildSigningState(cfg.SigningSecret, cfg.SigningKeyID, cfg.PreviousSigningSecret, cfg.PreviousSigningKeyID))
@@ -278,7 +283,6 @@ func (g *Guard) Authenticate(r *http.Request) (Principal, bool) {
 	if matched == nil {
 		return Principal{}, false
 	}
-	// When ephemeral task tokens are required, disable static antigravity tokens.
 	if g.requireEphemeral.Load() && matched.role == config.RoleAntigravity {
 		return Principal{}, false
 	}
@@ -301,7 +305,6 @@ func isLoopbackAddr(addr string) bool {
 }
 
 // CheckHost blocks DNS-rebinding requests carrying unexpected Host headers behind reverse proxies.
-// Loopback Host headers on non-loopback PublicURL deployments are accepted only for unproxied local peers.
 func (g *Guard) CheckHost(r *http.Request) bool {
 	rawHost := strings.TrimSpace(r.Host)
 	if rawHost == "" {
@@ -361,49 +364,6 @@ func (g *Guard) isAllowedOrigin(pol *originPolicy, origin string) bool {
 		return host == "127.0.0.1" || host == "localhost" || host == "::1"
 	}
 	return false
-}
-
-// AllowRate checks an isolated per-token bucket (never evicted by unauthenticated IP floods).
-func (g *Guard) AllowRate(tokenID, scope string, maxBurst float64, refillPerMin float64) bool {
-	return allowLRU(g.tokBuckets, tokenID+":"+scope, maxBurst, refillPerMin)
-}
-
-// AllowIPRate checks an O(1) LRU-bounded per-IP bucket (IPv6 normalized to /64).
-func (g *Guard) AllowIPRate(ip, scope string, maxBurst float64, refillPerMin float64) bool {
-	return allowLRU(g.ipBuckets, normalizeRateIP(ip)+":"+scope, maxBurst, refillPerMin)
-}
-
-// AllowAuthFailRate checks an isolated LRU cache for brute-force auth lockouts so normal traffic cannot evict it.
-func (g *Guard) AllowAuthFailRate(ip string, maxBurst float64, refillPerMin float64) bool {
-	return allowLRU(g.authFailBuckets, normalizeRateIP(ip), maxBurst, refillPerMin)
-}
-
-func allowLRU(cache *lru.Cache[string, *rate.Limiter], key string, maxBurst float64, refillPerMin float64) bool {
-	now := time.Now()
-	limRate := rate.Limit(refillPerMin / 60.0)
-	burst := max(1, int(maxBurst))
-	if lim, ok := cache.Get(key); ok {
-		if lim.Limit() != limRate || lim.Burst() != burst {
-			lim.SetLimitAt(now, limRate)
-			lim.SetBurstAt(now, burst)
-		}
-		return lim.AllowN(now, 1)
-	}
-	lim := rate.NewLimiter(limRate, burst)
-	allowed := lim.AllowN(now, 1)
-	cache.Add(key, lim)
-	return allowed
-}
-
-func normalizeRateIP(raw string) string {
-	ip := net.ParseIP(strings.TrimSpace(raw))
-	if ip == nil {
-		return strings.TrimSpace(raw)
-	}
-	if v4 := ip.To4(); v4 != nil {
-		return v4.String()
-	}
-	return ip.Mask(net.CIDRMask(64, 128)).String() + "/64"
 }
 
 // AcquireWaitSlot limits concurrent wait_for_task / wait_task_result long-polls per token.
