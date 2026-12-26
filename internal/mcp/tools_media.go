@@ -58,6 +58,10 @@ func (s *Server) toolGenerateImage(w http.ResponseWriter, r *http.Request, p aut
 		writeToolErr(w, id, "prompt is required")
 		return
 	}
+	if len(in.Prompt) > 8000 || len(in.AspectRatio) > 32 || len(in.Model) > 64 {
+		writeToolErr(w, id, "field limit exceeded")
+		return
+	}
 	if s.agy == nil {
 		writeToolErr(w, id, "Antigravity bridge unavailable")
 		return

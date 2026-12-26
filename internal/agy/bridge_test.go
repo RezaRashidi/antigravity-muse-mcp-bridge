@@ -12,6 +12,7 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"agy-muse-mcp/internal/artifacts"
 	"agy-muse-mcp/internal/auth"
@@ -197,11 +198,11 @@ func TestSecurityHardeningHelpers(t *testing.T) {
 	}
 	// 2. Git branch sanitization
 	for _, bad := range []string{"-flag", "a..b", "main; rm -rf /", "has space"} {
-		if got := sanitizeGitBranch(bad); got != "" {
+		if got := SanitizeGitBranch(bad); got != "" {
 			t.Fatalf("expected bad branch %q rejected, got %q", bad, got)
 		}
 	}
-	if got := sanitizeGitBranch("muse/tsk_123"); got != "muse/tsk_123" {
+	if got := SanitizeGitBranch("muse/tsk_123"); got != "muse/tsk_123" {
 		t.Fatalf("expected valid branch preserved, got %q", got)
 	}
 	// 3. Loopback guard blocks SSRF
@@ -222,5 +223,83 @@ func TestSecurityHardeningHelpers(t *testing.T) {
 	req.Header.Set("X-Real-IP", "evil\ninjected")
 	if got := auth.ClientIP(req); got != "127.0.0.1" {
 		t.Fatalf("expected fallback 127.0.0.1 for invalid X-Real-IP, got %q", got)
+	}
+}
+
+func TestUTF8TruncationTimeoutLeaseRequeueAndRedirectBlock(t *testing.T) {
+	// 1. UTF-8 rune-safe truncation must not corrupt Persian / emoji strings.
+	persian := strings.Repeat("سلام دنیا🚀 ", 20)
+	title := shortTitle(persian)
+	if !utf8.ValidString(title) {
+		t.Fatalf("shortTitle produced invalid UTF-8: %q", title)
+	}
+	if got := truncateUTF8(strings.Repeat("آزمایش ", 800), 4000); !utf8.ValidString(got) {
+		t.Fatal("truncateUTF8 produced invalid UTF-8")
+	}
+
+	dir := t.TempDir()
+	cfgVal := config.DefaultConfig()
+	cfg := &cfgVal
+	cfg.DBPath = filepath.Join(dir, "state.db")
+	cfg.ArtifactDir = filepath.Join(dir, "artifacts")
+	cfg.AntigravityHome = filepath.Join(dir, "agy")
+	cfg.SigningSecret = config.RandomHex(32)
+	cfg.MaxConcurrentAgy = 1
+	cfg.TaskTimeoutMin = 10
+
+	st, err := store.Open(cfg.DBPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	art, _ := artifacts.NewManager(cfg, st, auth.NewGuard(cfg))
+	bridge := NewBridge(cfg, st, art)
+
+	// 2. Resume prompt must include operator approval status and follow-up messages.
+	tk, _, err := st.CreateTask(store.CreateTaskInput{
+		FromRole: config.RoleMuse, ToRole: config.RoleAntigravity, Kind: "general", Prompt: "deploy check",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = st.RequestInput(tk.ID, config.RoleAntigravity, "Confirm action?", true)
+	approvedTask, err := st.ApproveHumanTask(tk.ID, true, "Operator says proceed")
+	if err != nil {
+		t.Fatal(err)
+	}
+	prompt := bridge.buildSafePrompt(approvedTask)
+	if !strings.Contains(prompt, "OPERATOR APPROVAL STATUS") || !strings.Contains(prompt, "Operator says proceed") {
+		t.Fatalf("resume prompt missing operator approval/note: %q", prompt)
+	}
+
+	// 3. Expired lease must be reclaimed before MaxConcurrentAgy blocks drainQueued.
+	claimed, err := st.ClaimNextQueuedTask(config.RoleAntigravity, "agy-bridge", 1)
+	if err != nil || claimed == nil {
+		t.Fatalf("expected claim to succeed, got %v %v", claimed, err)
+	}
+	time.Sleep(1100 * time.Millisecond)
+	requeued, err := st.RequeueExpiredLeases(config.RoleAntigravity)
+	if err != nil || requeued != 1 {
+		t.Fatalf("expected 1 expired lease requeued, got %d err=%v", requeued, err)
+	}
+
+	// 4. Redirect SSRF protection: lsClient must refuse HTTP 302 redirects.
+	redirSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, "http://169.254.169.254/latest/meta-data/", http.StatusFound)
+	}))
+	defer redirSrv.Close()
+	_, err = bridge.callLS(context.Background(), LSEndpoint{BaseURL: redirSrv.URL, CSRFToken: "tok"}, "/test", map[string]any{})
+	if err == nil || !strings.Contains(err.Error(), "HTTP 302") {
+		t.Fatalf("expected HTTP 302 error without following redirect, got %v", err)
+	}
+
+	// 5. Daemon SavedPath outside allowlist (e.g. /etc/passwd) must be rejected.
+	dmSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`{"ok":true,"result":{"mime_type":"image/png","saved_path":"/etc/passwd"}}`))
+	}))
+	defer dmSrv.Close()
+	cfg.DaemonURL = dmSrv.URL
+	if _, err := bridge.GenerateImage(context.Background(), config.RoleMuse, "cat", "", ""); err == nil {
+		t.Fatal("GenerateImage must reject SavedPath outside allowed directories")
 	}
 }

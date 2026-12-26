@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/signal"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -106,8 +107,20 @@ func cmdServe(args []string) error {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
-	go bridge.RunScheduler(ctx)
-	go artMgr.RunReaper(ctx)
+	var wg sync.WaitGroup
+	wg.Add(3)
+	go func() {
+		defer wg.Done()
+		bridge.RunScheduler(ctx)
+	}()
+	go func() {
+		defer wg.Done()
+		artMgr.RunReaper(ctx)
+	}()
+	go func() {
+		defer wg.Done()
+		watchConfigTokens(ctx, *cfgPath, guard)
+	}()
 
 	go func() {
 		<-ctx.Done()
@@ -117,10 +130,64 @@ func cmdServe(args []string) error {
 	}()
 
 	log.Printf("[agy-muse-mcp] listening on %s (public=%s)", cfg.ListenAddr, cfg.PublicURL)
-	if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
-		return err
+	serveErr := srv.ListenAndServe()
+	stop()
+	wg.Wait()
+	mcpSrv.Wait()
+	if serveErr != nil && serveErr != http.ErrServerClosed {
+		return serveErr
 	}
 	return nil
+}
+
+// watchConfigTokens hot-reloads tokens on SIGHUP or config.json changes so token revocations
+// take effect immediately without requiring a service restart.
+func watchConfigTokens(ctx context.Context, cfgPath string, guard *auth.Guard) {
+	hup := make(chan os.Signal, 1)
+	signal.Notify(hup, syscall.SIGHUP)
+	defer signal.Stop(hup)
+
+	var lastMod time.Time
+	var lastSize int64
+	if info, err := os.Stat(cfgPath); err == nil {
+		lastMod = info.ModTime()
+		lastSize = info.Size()
+	}
+
+	reload := func(reason string) {
+		newCfg, err := config.Load(cfgPath)
+		if err != nil {
+			log.Printf("[agy-muse-mcp] token reload (%s) failed: %v", reason, err)
+			return
+		}
+		guard.ReloadTokens(newCfg.Tokens)
+		log.Printf("[agy-muse-mcp] reloaded %d token records (%s)", len(newCfg.Tokens), reason)
+	}
+
+	tick := time.NewTicker(5 * time.Second)
+	defer tick.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-hup:
+			if info, err := os.Stat(cfgPath); err == nil {
+				lastMod = info.ModTime()
+				lastSize = info.Size()
+			}
+			reload("SIGHUP")
+		case <-tick.C:
+			info, err := os.Stat(cfgPath)
+			if err != nil {
+				continue
+			}
+			if !info.ModTime().Equal(lastMod) || info.Size() != lastSize {
+				lastMod = info.ModTime()
+				lastSize = info.Size()
+				reload("config change")
+			}
+		}
+	}
 }
 
 func cmdInit(args []string) error {
@@ -227,7 +294,11 @@ func cmdToken(args []string) error {
 		if !found {
 			return fmt.Errorf("token id %q not found", *tokID)
 		}
-		return config.Save(*cfgPath, cfg)
+		if err := config.Save(*cfgPath, cfg); err != nil {
+			return err
+		}
+		fmt.Fprintf(os.Stderr, "revoked %s (running server auto-reloads within 5s or immediately on SIGHUP)\n", *tokID)
+		return nil
 	default:
 		return fmt.Errorf("unknown token subcommand %q", action)
 	}

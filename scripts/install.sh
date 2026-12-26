@@ -6,6 +6,20 @@ INSTALL_DIR="${INSTALL_DIR:-/usr/local/bin}"
 BIN_NAME="agy-muse-mcp"
 VERSION="${VERSION:-latest}"
 
+case "$VERSION" in
+  latest) ;;
+  v[0-9]*)
+    if ! printf '%s' "$VERSION" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+([.-][A-Za-z0-9]+)?$'; then
+      echo "Invalid VERSION format: $VERSION" >&2
+      exit 1
+    fi
+    ;;
+  *)
+    echo "Invalid VERSION format: $VERSION (expected 'latest' or 'vX.Y.Z')" >&2
+    exit 1
+    ;;
+esac
+
 os="$(uname -s | tr '[:upper:]' '[:lower:]')"
 arch="$(uname -m)"
 case "$arch" in
@@ -27,13 +41,14 @@ else
 fi
 
 tmpdir="$(mktemp -d)"
-trap 'rm -rf -- "$tmpdir"' EXIT INT TERM
+staged=""
+trap 'rm -rf -- "$tmpdir"; [ -n "$staged" ] && rm -f -- "$staged"' EXIT INT TERM
 
 echo "Downloading ${asset} (${VERSION})..."
 curl -fsSL --proto '=https' --tlsv1.2 -- "${base_url}/${asset}" -o "${tmpdir}/${asset}"
 curl -fsSL --proto '=https' --tlsv1.2 -- "${base_url}/checksums.txt" -o "${tmpdir}/checksums.txt"
 
-expected="$(grep -E "[[:space:]]${asset}\$" "${tmpdir}/checksums.txt" | awk '{print $1}' | head -n 1)"
+expected="$(awk -v target="$asset" '$2 == target {print $1; exit}' "${tmpdir}/checksums.txt")"
 if [ -z "$expected" ]; then
   echo "Checksum entry missing for ${asset}" >&2
   exit 1
@@ -54,9 +69,11 @@ if [ "$actual" != "$expected" ]; then
 fi
 
 mkdir -p -- "$INSTALL_DIR"
-chmod 755 -- "${tmpdir}/${asset}"
-mv -f -- "${tmpdir}/${asset}" "${INSTALL_DIR}/${BIN_NAME}.new"
-mv -f -- "${INSTALL_DIR}/${BIN_NAME}.new" "${INSTALL_DIR}/${BIN_NAME}"
+staged="$(mktemp "${INSTALL_DIR}/${BIN_NAME}.XXXXXX")"
+cp -- "${tmpdir}/${asset}" "$staged"
+chmod 755 -- "$staged"
+mv -f -- "$staged" "${INSTALL_DIR}/${BIN_NAME}"
+staged=""
 
 echo "Installed: $("${INSTALL_DIR}/${BIN_NAME}" version)"
 echo "Path: ${INSTALL_DIR}/${BIN_NAME}"

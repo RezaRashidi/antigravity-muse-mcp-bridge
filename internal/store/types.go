@@ -1,4 +1,4 @@
-// Package store provides SQLite-backed task queue, message, artifact, upload, and audit persistence.
+// Package store provides SQLite-backed task queue, message, artifact, upload, session, and audit persistence.
 package store
 
 import (
@@ -60,6 +60,7 @@ type Task struct {
 	Question              string          `json:"question,omitempty"`
 	ClaimedBy             string          `json:"claimed_by,omitempty"`
 	LeaseExpiresAt        int64           `json:"lease_expires_at,omitempty"`
+	StartedAt             string          `json:"started_at,omitempty"`
 	Summary               string          `json:"summary,omitempty"`
 	ResultArtifactIDs     []string        `json:"result_artifact_ids,omitempty"`
 	ResultMetadata        json.RawMessage `json:"result_metadata,omitempty"`

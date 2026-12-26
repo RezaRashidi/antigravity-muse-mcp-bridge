@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	"agy-muse-mcp/internal/agy"
 	"agy-muse-mcp/internal/auth"
 	"agy-muse-mcp/internal/config"
 	"agy-muse-mcp/internal/store"
@@ -86,7 +87,6 @@ func (s *Server) toolCreateTask(w http.ResponseWriter, _ *http.Request, p auth.P
 		return
 	}
 
-	// Enforce strict role direction: muse -> antigravity, antigravity -> muse.
 	toRole := ""
 	switch p.Role {
 	case config.RoleMuse:
@@ -113,9 +113,28 @@ func (s *Server) toolCreateTask(w http.ResponseWriter, _ *http.Request, p auth.P
 			writeToolErr(w, id, "admin must specify to='muse' or 'antigravity'")
 			return
 		}
+		if (toRole == config.RoleAntigravity && !store.AllowedAgyKinds[in.Kind]) ||
+			(toRole == config.RoleMuse && !store.AllowedMuseKinds[in.Kind]) {
+			writeToolErr(w, id, fmt.Sprintf("invalid kind %q for %s", in.Kind, toRole))
+			return
+		}
 	default:
 		writeToolErr(w, id, "forbidden role")
 		return
+	}
+
+	if err := s.art.ValidateAccess(in.ArtifactIDs, p.Role); err != nil {
+		writeToolErr(w, id, err.Error())
+		return
+	}
+
+	branch := strings.TrimSpace(in.GitBranch)
+	if branch != "" {
+		branch = agy.SanitizeGitBranch(branch)
+		if branch == "" {
+			writeToolErr(w, id, "invalid git_branch format")
+			return
+		}
 	}
 
 	t, dedup, err := s.store.CreateTask(store.CreateTaskInput{
@@ -127,7 +146,7 @@ func (s *Server) toolCreateTask(w http.ResponseWriter, _ *http.Request, p auth.P
 		Prompt:         in.Prompt,
 		Params:         in.Params,
 		ProjectKey:     strings.TrimSpace(in.ProjectKey),
-		GitBranch:      strings.TrimSpace(in.GitBranch),
+		GitBranch:      branch,
 		Model:          strings.TrimSpace(in.Model),
 		ArtifactIDs:    in.ArtifactIDs,
 		MaxHops:        s.cfg.MaxHops,
@@ -146,214 +165,6 @@ func (s *Server) toolCreateTask(w http.ResponseWriter, _ *http.Request, p auth.P
 		"deduplicated": dedup,
 		"created_at":   t.CreatedAt,
 	})
-}
-
-func (s *Server) toolWaitForTask(w http.ResponseWriter, r *http.Request, p auth.Principal, ip string, id json.RawMessage, raw json.RawMessage) {
-	if p.Role != config.RoleMuse && p.Role != config.RoleAdmin {
-		writeToolErr(w, id, "wait_for_task is restricted to muse role")
-		return
-	}
-	release, ok := s.guard.AcquireWaitSlot(p.TokenID, 3)
-	if !ok {
-		writeToolErr(w, id, "too many concurrent wait_for_task connections (max 3)")
-		return
-	}
-	defer release()
-
-	var in struct {
-		TimeoutSec int `json:"timeout_sec"`
-		LeaseSec   int `json:"lease_sec"`
-	}
-	_ = json.Unmarshal(raw, &in)
-	if in.TimeoutSec <= 0 {
-		in.TimeoutSec = 25
-	}
-	if in.TimeoutSec > 25 {
-		in.TimeoutSec = 25
-	}
-	if in.LeaseSec <= 0 || in.LeaseSec > 900 {
-		in.LeaseSec = 180
-	}
-
-	deadline := time.NewTimer(time.Duration(in.TimeoutSec) * time.Second)
-	defer deadline.Stop()
-
-	for {
-		ch := s.store.WaitChannel(config.RoleMuse)
-		t, err := s.store.ClaimNextQueuedTask(config.RoleMuse, p.TokenID, in.LeaseSec)
-		if err != nil {
-			writeToolErr(w, id, err.Error())
-			return
-		}
-		if t != nil {
-			s.store.LogAudit(p.Role, p.TokenID, ip, "claim_task", t.ID, "ok", t.Kind)
-			writeToolOK(w, id, map[string]any{
-				"task":      t,
-				"artifacts": s.art.ResolveViews(t.ArtifactIDs, p.Role),
-			})
-			return
-		}
-		select {
-		case <-r.Context().Done():
-			return
-		case <-deadline.C:
-			writeToolOK(w, id, map[string]any{"task": nil})
-			return
-		case <-ch:
-		}
-	}
-}
-
-func (s *Server) toolGetTask(w http.ResponseWriter, p auth.Principal, id json.RawMessage, raw json.RawMessage) {
-	var in struct {
-		TaskID string `json:"task_id"`
-	}
-	if err := json.Unmarshal(raw, &in); err != nil || strings.TrimSpace(in.TaskID) == "" {
-		writeToolErr(w, id, "task_id is required")
-		return
-	}
-	t, err := s.store.GetTask(strings.TrimSpace(in.TaskID))
-	if err != nil {
-		writeToolErr(w, id, err.Error())
-		return
-	}
-	if p.Role != config.RoleAdmin && t.FromRole != p.Role && t.ToRole != p.Role {
-		writeToolErr(w, id, "forbidden")
-		return
-	}
-	msgs, _ := s.store.ListMessages(t.ID)
-	writeToolOK(w, id, map[string]any{
-		"task":             t,
-		"messages":         msgs,
-		"input_artifacts":  s.art.ResolveViews(t.ArtifactIDs, p.Role),
-		"result_artifacts": s.art.ResolveViews(t.ResultArtifactIDs, p.Role),
-	})
-}
-
-func isTaskResultReady(status string) bool {
-	return status == store.StatusDone || status == store.StatusFailed || status == store.StatusCanceled || status == store.StatusNeedsInput
-}
-
-func (s *Server) toolWaitTaskResult(w http.ResponseWriter, r *http.Request, p auth.Principal, id json.RawMessage, raw json.RawMessage) {
-	var in struct {
-		TaskID     string   `json:"task_id"`
-		TaskIDs    []string `json:"task_ids"`
-		TimeoutSec int      `json:"timeout_sec"`
-	}
-	if err := json.Unmarshal(raw, &in); err != nil {
-		writeToolErr(w, id, "invalid arguments: "+err.Error())
-		return
-	}
-	seen := map[string]bool{}
-	var ids []string
-	addID := func(v string) {
-		v = strings.TrimSpace(v)
-		if v != "" && !seen[v] && len(ids) < 20 {
-			seen[v] = true
-			ids = append(ids, v)
-		}
-	}
-	addID(in.TaskID)
-	for _, tid := range in.TaskIDs {
-		addID(tid)
-	}
-	if len(ids) == 0 {
-		writeToolErr(w, id, "task_id or task_ids is required")
-		return
-	}
-	if in.TimeoutSec <= 0 {
-		in.TimeoutSec = 25
-	}
-	if in.TimeoutSec > 25 {
-		in.TimeoutSec = 25
-	}
-	release, ok := s.guard.AcquireWaitSlot(p.TokenID+":res", 5)
-	if !ok {
-		writeToolErr(w, id, "too many concurrent wait_task_result connections (max 5)")
-		return
-	}
-	defer release()
-
-	deadline := time.NewTimer(time.Duration(in.TimeoutSec) * time.Second)
-	defer deadline.Stop()
-
-	for {
-		ch := s.store.WaitChannel("task_update")
-		var firstTask *store.Task
-		for _, tid := range ids {
-			t, err := s.store.GetTask(tid)
-			if err != nil {
-				writeToolErr(w, id, fmt.Sprintf("task %s: %v", tid, err))
-				return
-			}
-			if p.Role != config.RoleAdmin && t.FromRole != p.Role && t.ToRole != p.Role {
-				writeToolErr(w, id, "forbidden")
-				return
-			}
-			if firstTask == nil {
-				firstTask = t
-			}
-			if isTaskResultReady(t.Status) {
-				msgs, _ := s.store.ListMessages(t.ID)
-				writeToolOK(w, id, map[string]any{
-					"task":             t,
-					"messages":         msgs,
-					"input_artifacts":  s.art.ResolveViews(t.ArtifactIDs, p.Role),
-					"result_artifacts": s.art.ResolveViews(t.ResultArtifactIDs, p.Role),
-					"timed_out":        false,
-				})
-				return
-			}
-		}
-		select {
-		case <-r.Context().Done():
-			return
-		case <-deadline.C:
-			if len(ids) == 1 && firstTask != nil {
-				msgs, _ := s.store.ListMessages(firstTask.ID)
-				writeToolOK(w, id, map[string]any{
-					"task":             firstTask,
-					"messages":         msgs,
-					"input_artifacts":  s.art.ResolveViews(firstTask.ArtifactIDs, p.Role),
-					"result_artifacts": s.art.ResolveViews(firstTask.ResultArtifactIDs, p.Role),
-					"timed_out":        true,
-				})
-				return
-			}
-			writeToolOK(w, id, map[string]any{
-				"task":             nil,
-				"pending_task_ids": ids,
-				"timed_out":        true,
-			})
-			return
-		case <-ch:
-		}
-	}
-}
-
-func (s *Server) toolListTasks(w http.ResponseWriter, p auth.Principal, id json.RawMessage, raw json.RawMessage) {
-	var in struct {
-		Direction string `json:"direction"`
-		Status    string `json:"status"`
-		Kind      string `json:"kind"`
-		Limit     int    `json:"limit"`
-	}
-	_ = json.Unmarshal(raw, &in)
-	toRole, fromRole := "", ""
-	if p.Role != config.RoleAdmin {
-		switch strings.ToLower(strings.TrimSpace(in.Direction)) {
-		case "inbox":
-			toRole = p.Role
-		case "outbox":
-			fromRole = p.Role
-		}
-	}
-	tasks, err := s.store.ListTasks(toRole, fromRole, strings.TrimSpace(in.Status), strings.TrimSpace(in.Kind), in.Limit)
-	if err != nil {
-		writeToolErr(w, id, err.Error())
-		return
-	}
-	writeToolOK(w, id, map[string]any{"tasks": tasks, "count": len(tasks)})
 }
 
 func (s *Server) toolPostMessage(w http.ResponseWriter, p auth.Principal, ip string, id json.RawMessage, raw json.RawMessage) {
@@ -379,12 +190,16 @@ func (s *Server) toolPostMessage(w http.ResponseWriter, p auth.Principal, ip str
 		writeToolErr(w, id, "forbidden")
 		return
 	}
+	if err := s.art.ValidateAccess(in.ArtifactIDs, p.Role); err != nil {
+		writeToolErr(w, id, err.Error())
+		return
+	}
 	msg, err := s.store.AddMessage(existing.ID, p.Role, strings.TrimSpace(in.Text), in.ArtifactIDs)
 	if err != nil {
 		writeToolErr(w, id, err.Error())
 		return
 	}
-	s.store.LogAudit(p.Role, p.TokenID, ip, "post_task_message", in.TaskID, "ok", "")
+	s.store.LogAudit(p.Role, p.TokenID, ip, "post_task_message", existing.ID, "ok", "")
 	writeToolOK(w, id, msg)
 }
 
@@ -396,6 +211,10 @@ func (s *Server) toolRequestInput(w http.ResponseWriter, p auth.Principal, ip st
 	}
 	if err := json.Unmarshal(raw, &in); err != nil || strings.TrimSpace(in.TaskID) == "" || strings.TrimSpace(in.Question) == "" {
 		writeToolErr(w, id, "task_id and question are required")
+		return
+	}
+	if len(in.Question) > 8000 {
+		writeToolErr(w, id, "question exceeds 8000 chars")
 		return
 	}
 	t, err := s.store.RequestInput(strings.TrimSpace(in.TaskID), p.Role, strings.TrimSpace(in.Question), in.RequiresHumanApproval)
@@ -416,6 +235,10 @@ func (s *Server) toolHeartbeat(w http.ResponseWriter, p auth.Principal, id json.
 		writeToolErr(w, id, "task_id is required")
 		return
 	}
+	if len(in.ProgressNote) > 4000 {
+		writeToolErr(w, id, "progress_note exceeds 4000 chars")
+		return
+	}
 	t, err := s.store.HeartbeatTask(strings.TrimSpace(in.TaskID), p.Role, strings.TrimSpace(in.ProgressNote), 180)
 	if err != nil {
 		writeToolErr(w, id, err.Error())
@@ -424,7 +247,7 @@ func (s *Server) toolHeartbeat(w http.ResponseWriter, p auth.Principal, id json.
 	writeToolOK(w, id, map[string]any{"task_id": t.ID, "status": t.Status, "lease_expires_at": t.LeaseExpiresAt})
 }
 
-func (s *Server) toolDeliverResult(w http.ResponseWriter, r *http.Request, p auth.Principal, ip string, id json.RawMessage, raw json.RawMessage) {
+func (s *Server) toolDeliverResult(w http.ResponseWriter, _ *http.Request, p auth.Principal, ip string, id json.RawMessage, raw json.RawMessage) {
 	var in struct {
 		TaskID      string          `json:"task_id"`
 		Status      string          `json:"status"`
@@ -433,23 +256,44 @@ func (s *Server) toolDeliverResult(w http.ResponseWriter, r *http.Request, p aut
 		GitBranch   string          `json:"git_branch"`
 		Metadata    json.RawMessage `json:"metadata"`
 	}
-	if err := json.Unmarshal(raw, &in); err != nil || strings.TrimSpace(in.TaskID) == "" {
+	if err := json.Unmarshal(raw, &in); err != nil || strings.TrimSpace(in.TaskID) == "" || strings.TrimSpace(in.Summary) == "" {
 		writeToolErr(w, id, "task_id, status, and summary are required")
 		return
 	}
-	if len(in.Summary) > 32000 || len(in.ArtifactIDs) > 20 || len(in.Metadata) > 32*1024 {
+	if len(in.Summary) > 32000 || len(in.ArtifactIDs) > 20 || len(in.Metadata) > 32*1024 || len(in.GitBranch) > 120 {
 		writeToolErr(w, id, "result field limit exceeded")
 		return
 	}
-	t, err := s.store.DeliverResult(strings.TrimSpace(in.TaskID), p.Role, strings.ToLower(strings.TrimSpace(in.Status)), strings.TrimSpace(in.Summary), in.ArtifactIDs, in.GitBranch, in.Metadata)
+	branch := strings.TrimSpace(in.GitBranch)
+	if branch != "" {
+		branch = agy.SanitizeGitBranch(branch)
+		if branch == "" {
+			writeToolErr(w, id, "invalid git_branch format")
+			return
+		}
+	}
+	if err := s.art.ValidateAccess(in.ArtifactIDs, p.Role); err != nil {
+		writeToolErr(w, id, err.Error())
+		return
+	}
+	t, err := s.store.DeliverResult(strings.TrimSpace(in.TaskID), p.Role, strings.ToLower(strings.TrimSpace(in.Status)), strings.TrimSpace(in.Summary), in.ArtifactIDs, branch, in.Metadata)
 	if err != nil {
 		writeToolErr(w, id, err.Error())
 		return
 	}
 	if t.ToRole == config.RoleAntigravity && t.AgyConversationID != "" && s.cfg.AutoArchiveDone && s.agy != nil {
+		s.bgWG.Add(1)
 		go func(cid string) {
-			time.Sleep(2 * time.Second)
-			_ = s.agy.ArchiveConversation(context.Background(), cid)
+			defer s.bgWG.Done()
+			ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+			defer cancel()
+			timer := time.NewTimer(2 * time.Second)
+			defer timer.Stop()
+			select {
+			case <-timer.C:
+				_ = s.agy.ArchiveConversation(ctx, cid)
+			case <-ctx.Done():
+			}
 		}(t.AgyConversationID)
 	}
 	s.store.LogAudit(p.Role, p.TokenID, ip, "deliver_result", t.ID, t.Status, "")
@@ -467,6 +311,10 @@ func (s *Server) toolCancelTask(w http.ResponseWriter, r *http.Request, p auth.P
 	}
 	if err := json.Unmarshal(raw, &in); err != nil || strings.TrimSpace(in.TaskID) == "" {
 		writeToolErr(w, id, "task_id is required")
+		return
+	}
+	if len(in.Reason) > 2000 {
+		writeToolErr(w, id, "reason exceeds 2000 chars")
 		return
 	}
 	existing, err := s.store.GetTask(strings.TrimSpace(in.TaskID))
@@ -490,6 +338,6 @@ func (s *Server) toolCancelTask(w http.ResponseWriter, r *http.Request, p auth.P
 	if t.AgyConversationID != "" && s.agy != nil {
 		_ = s.agy.CancelConversation(r.Context(), t.AgyConversationID)
 	}
-	s.store.LogAudit(p.Role, p.TokenID, ip, "cancel_task", t.ID, "ok", in.Reason)
+	s.store.LogAudit(p.Role, p.TokenID, ip, "cancel_task", t.ID, "ok", auth.Redact(strings.TrimSpace(in.Reason)))
 	writeToolOK(w, id, map[string]any{"task_id": t.ID, "status": t.Status})
 }

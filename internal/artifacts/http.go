@@ -1,0 +1,267 @@
+package artifacts
+
+import (
+	"crypto/hmac"
+	"crypto/sha256"
+	"crypto/subtle"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"time"
+
+	"agy-muse-mcp/internal/auth"
+	"agy-muse-mcp/internal/config"
+	"agy-muse-mcp/internal/store"
+)
+
+// SignedURL generates an HMAC-SHA256 expiring download URL without exposing Bearer tokens.
+func (m *Manager) SignedURL(id string, exp time.Time) string {
+	expUnix := strconv.FormatInt(exp.Unix(), 10)
+	sig := m.signArtifact(id, expUnix)
+	return fmt.Sprintf("%s/artifacts/%s?exp=%s&sig=%s", m.cfg.PublicURL, id, expUnix, sig)
+}
+
+func (m *Manager) signArtifact(id, expUnix string) string {
+	mac := hmac.New(sha256.New, []byte(m.cfg.SigningSecret))
+	_, _ = mac.Write([]byte("artifact:" + id + ":" + expUnix))
+	return hex.EncodeToString(mac.Sum(nil))
+}
+
+func (m *Manager) verifySig(id, expUnix, gotSig string) bool {
+	ts, err := strconv.ParseInt(expUnix, 10, 64)
+	if err != nil || time.Now().Unix() > ts {
+		return false
+	}
+	want := []byte(m.signArtifact(id, expUnix))
+	got := []byte(strings.ToLower(strings.TrimSpace(gotSig)))
+	return len(want) == len(got) && subtle.ConstantTimeCompare(want, got) == 1
+}
+
+func (m *Manager) handleArtifactsRoot(w http.ResponseWriter, r *http.Request) {
+	if !m.guard.CheckOrigin(r) {
+		writeJSON(w, http.StatusForbidden, map[string]any{"error": "forbidden origin"})
+		return
+	}
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"error": "POST required"})
+		return
+	}
+	ip := auth.ClientIP(r)
+	if !m.guard.AllowIPRate(ip, "artifact_ip", 60, 180) {
+		writeJSON(w, http.StatusTooManyRequests, map[string]any{"error": "rate limit exceeded"})
+		return
+	}
+	p, ok := m.guard.Authenticate(r)
+	if !ok {
+		writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "unauthorized"})
+		return
+	}
+	if !m.guard.AllowRate(p.TokenID, "artifact_upload", 15, 30) {
+		writeJSON(w, http.StatusTooManyRequests, map[string]any{"error": "upload rate limit exceeded"})
+		return
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, maxSingleUploadBytes+multipartOverheadBytes)
+	mr, err := r.MultipartReader()
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid multipart request"})
+		return
+	}
+
+	var reqMIME, taskID, filename, partMIME, tmpPath, actualSHA string
+	var sniffBuf []byte
+	var written int64
+	hasFile := false
+
+	defer func() {
+		if tmpPath != "" {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+
+	for {
+		part, pErr := mr.NextPart()
+		if errors.Is(pErr, io.EOF) {
+			break
+		}
+		if pErr != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "failed reading multipart stream"})
+			return
+		}
+		switch part.FormName() {
+		case "mime_type":
+			b, _ := io.ReadAll(io.LimitReader(part, 256))
+			reqMIME = strings.TrimSpace(string(b))
+			_ = part.Close()
+		case "task_id":
+			b, _ := io.ReadAll(io.LimitReader(part, 128))
+			taskID = strings.TrimSpace(string(b))
+			_ = part.Close()
+		case "file":
+			if hasFile {
+				_ = part.Close()
+				continue
+			}
+			hasFile = true
+			filename = part.FileName()
+			partMIME = part.Header.Get("Content-Type")
+			tmpPath = filepath.Join(m.cfg.ArtifactDir, "tmp", "single_"+config.RandomHex(10)+".part")
+			dst, oErr := os.OpenFile(tmpPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
+			if oErr != nil {
+				_ = part.Close()
+				writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "failed to create temp file"})
+				return
+			}
+			h := sha256.New()
+			sniff := &limitedCollector{max: sniffWindow}
+			n, cErr := io.Copy(io.MultiWriter(dst, h, sniff), io.LimitReader(part, maxSingleUploadBytes+1))
+			closeErr := dst.Close()
+			_ = part.Close()
+			if cErr != nil || closeErr != nil {
+				writeJSON(w, http.StatusBadRequest, map[string]any{"error": "file stream failed"})
+				return
+			}
+			if n > maxSingleUploadBytes {
+				writeJSON(w, http.StatusRequestEntityTooLarge, map[string]any{"error": "file exceeds 32 MiB single upload limit; use /artifacts/uploads for chunked upload"})
+				return
+			}
+			written = n
+			sniffBuf = sniff.buf
+			actualSHA = hex.EncodeToString(h.Sum(nil))
+		default:
+			_ = part.Close()
+		}
+	}
+
+	if !hasFile || written == 0 {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "missing or empty 'file' form field"})
+		return
+	}
+	if reqMIME == "" {
+		reqMIME = partMIME
+	}
+	normMIME, ext, okMIME := normalizeAllowedMIME(reqMIME, sniffBuf)
+	if !okMIME {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "disallowed mime type"})
+		return
+	}
+	if err := m.checkDiskQuota(written); err != nil {
+		writeJSON(w, http.StatusInsufficientStorage, map[string]any{"error": err.Error()})
+		return
+	}
+
+	id := "art_" + config.RandomHex(10)
+	finalPath := filepath.Join(m.cfg.ArtifactDir, "files", id+ext)
+	if err := os.Rename(tmpPath, finalPath); err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "failed to finalize artifact"})
+		return
+	}
+	tmpPath = ""
+
+	art := store.Artifact{
+		ID:        id,
+		OwnerRole: p.Role,
+		TaskID:    taskID,
+		Filename:  sanitizeFilename(filename, id+ext),
+		MimeType:  normMIME,
+		SizeBytes: written,
+		SHA256:    actualSHA,
+		DiskPath:  finalPath,
+	}
+	if err := m.store.SaveArtifact(art); err != nil {
+		_ = os.Remove(finalPath)
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "failed to persist artifact"})
+		return
+	}
+	view := m.View(&art, p.Role)
+	m.store.LogAudit(p.Role, p.TokenID, ip, "artifact_upload", taskID, "ok", view.ID)
+	writeJSON(w, http.StatusCreated, view)
+}
+
+type limitedCollector struct {
+	buf []byte
+	max int
+}
+
+func (l *limitedCollector) Write(p []byte) (int, error) {
+	if rem := l.max - len(l.buf); rem > 0 {
+		if len(p) > rem {
+			l.buf = append(l.buf, p[:rem]...)
+		} else {
+			l.buf = append(l.buf, p...)
+		}
+	}
+	return len(p), nil
+}
+
+func (m *Manager) handleArtifactDownload(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"error": "GET required"})
+		return
+	}
+	ip := auth.ClientIP(r)
+	if !m.guard.AllowIPRate(ip, "artifact_dl", 60, 240) {
+		writeJSON(w, http.StatusTooManyRequests, map[string]any{"error": "download rate limit exceeded"})
+		return
+	}
+	id := strings.Trim(strings.TrimPrefix(r.URL.Path, "/artifacts/"), "/")
+	if !strings.HasPrefix(id, "art_") || len(id) > 64 || strings.Contains(id, "/") {
+		http.NotFound(w, r)
+		return
+	}
+	sigOK := m.verifySig(id, r.URL.Query().Get("exp"), r.URL.Query().Get("sig"))
+	var principal auth.Principal
+	if !sigOK {
+		var authOK bool
+		principal, authOK = m.guard.Authenticate(r)
+		if !authOK {
+			writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "invalid or expired artifact signature"})
+			return
+		}
+	}
+	art, err := m.store.GetArtifact(id)
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			http.NotFound(w, r)
+			return
+		}
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "internal storage error"})
+		return
+	}
+	if !sigOK && !m.store.CanRoleAccessArtifact(art, principal.Role) {
+		writeJSON(w, http.StatusForbidden, map[string]any{"error": "forbidden"})
+		return
+	}
+	f, err := os.Open(art.DiskPath)
+	if err != nil {
+		http.NotFound(w, r)
+		return
+	}
+	defer f.Close()
+	st, err := f.Stat()
+	if err != nil {
+		http.NotFound(w, r)
+		return
+	}
+	// Extend write deadline so large 500 MiB downloads are not killed by http.Server.WriteTimeout.
+	rc := http.NewResponseController(w)
+	_ = rc.SetWriteDeadline(time.Now().Add(30 * time.Minute))
+
+	w.Header().Set("Content-Type", art.MimeType)
+	w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename=%q`, art.Filename))
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Header().Set("Cache-Control", "private, no-store")
+	http.ServeContent(w, r, art.Filename, st.ModTime(), f)
+}
+
+func writeJSON(w http.ResponseWriter, code int, v any) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(code)
+	_ = json.NewEncoder(w).Encode(v)
+}

@@ -4,6 +4,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -24,6 +25,11 @@ func (m *Manager) handleUploadInit(w http.ResponseWriter, r *http.Request) {
 	}
 	if r.Method != http.MethodPost {
 		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"error": "POST required"})
+		return
+	}
+	ip := auth.ClientIP(r)
+	if !m.guard.AllowIPRate(ip, "artifact_ip", 60, 180) {
+		writeJSON(w, http.StatusTooManyRequests, map[string]any{"error": "rate limit exceeded"})
 		return
 	}
 	p, ok := m.guard.Authenticate(r)
@@ -55,6 +61,14 @@ func (m *Manager) handleUploadInit(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": fmt.Sprintf("total_size must be 1..%d bytes", m.cfg.MaxArtifactBytes)})
 		return
 	}
+	if active, err := m.store.CountActiveUploads(p.Role); err == nil && active >= maxActiveUploadsRole {
+		writeJSON(w, http.StatusTooManyRequests, map[string]any{"error": "too many concurrent active upload sessions"})
+		return
+	}
+	if err := m.checkDiskQuota(in.TotalSize); err != nil {
+		writeJSON(w, http.StatusInsufficientStorage, map[string]any{"error": err.Error()})
+		return
+	}
 	id := "upl_" + config.RandomHex(10)
 	tmpPath := filepath.Join(m.cfg.ArtifactDir, "tmp", id+".part")
 	if err := os.WriteFile(tmpPath, nil, 0o600); err != nil {
@@ -73,7 +87,7 @@ func (m *Manager) handleUploadInit(w http.ResponseWriter, r *http.Request) {
 	}
 	if err := m.store.CreateUpload(u); err != nil {
 		_ = os.Remove(tmpPath)
-		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "failed to create upload session"})
 		return
 	}
 	writeJSON(w, http.StatusCreated, map[string]any{
@@ -86,6 +100,11 @@ func (m *Manager) handleUploadInit(w http.ResponseWriter, r *http.Request) {
 func (m *Manager) handleUploadByID(w http.ResponseWriter, r *http.Request) {
 	if !m.guard.CheckOrigin(r) {
 		writeJSON(w, http.StatusForbidden, map[string]any{"error": "forbidden origin"})
+		return
+	}
+	ip := auth.ClientIP(r)
+	if !m.guard.AllowIPRate(ip, "artifact_ip", 90, 240) {
+		writeJSON(w, http.StatusTooManyRequests, map[string]any{"error": "rate limit exceeded"})
 		return
 	}
 	p, ok := m.guard.Authenticate(r)
@@ -111,8 +130,10 @@ func (m *Manager) handleUploadByID(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusNotFound, map[string]any{"error": "upload not found"})
 		return
 	}
-	m.uploadMu.Lock()
-	defer m.uploadMu.Unlock()
+
+	unlock := m.lockUpload(uploadID)
+	defer unlock()
+
 	u, err := m.store.GetUpload(uploadID)
 	if err != nil {
 		writeJSON(w, http.StatusNotFound, map[string]any{"error": "upload not found"})
@@ -156,17 +177,23 @@ func (m *Manager) handleUploadByID(w http.ResponseWriter, r *http.Request) {
 	}
 	n, err := io.Copy(f, io.LimitReader(r.Body, limit+1))
 	if err != nil {
+		_ = f.Truncate(offset)
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "chunk read failed"})
 		return
 	}
-	if n > remain {
+	if n == 0 {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "empty chunk"})
+		return
+	}
+	if n > limit {
 		_ = f.Truncate(offset)
-		writeJSON(w, http.StatusRequestEntityTooLarge, map[string]any{"error": "chunk exceeds declared total_size"})
+		writeJSON(w, http.StatusRequestEntityTooLarge, map[string]any{"error": "chunk exceeds allowed chunk/total size"})
 		return
 	}
 	newOff := offset + n
 	if err := m.store.UpdateUploadOffset(u.ID, newOff); err != nil {
-		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+		_ = f.Truncate(offset)
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "failed to update upload offset"})
 		return
 	}
 	w.Header().Set("Upload-Offset", strconv.FormatInt(newOff, 10))
@@ -178,8 +205,9 @@ func (m *Manager) handleUploadComplete(w http.ResponseWriter, r *http.Request, p
 		writeJSON(w, http.StatusNotFound, map[string]any{"error": "upload not found"})
 		return
 	}
-	m.uploadMu.Lock()
-	defer m.uploadMu.Unlock()
+	unlock := m.lockUpload(uploadID)
+	defer unlock()
+
 	u, err := m.store.GetUpload(uploadID)
 	if err != nil {
 		writeJSON(w, http.StatusNotFound, map[string]any{"error": "upload not found"})
@@ -198,9 +226,18 @@ func (m *Manager) handleUploadComplete(w http.ResponseWriter, r *http.Request, p
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "temp missing"})
 		return
 	}
-	headBuf := make([]byte, 512)
-	hn, _ := io.ReadFull(f, headBuf)
-	_, _ = f.Seek(0, io.SeekStart)
+	headBuf := make([]byte, sniffWindow)
+	hn, readErr := io.ReadFull(f, headBuf)
+	if readErr != nil && !errors.Is(readErr, io.EOF) && !errors.Is(readErr, io.ErrUnexpectedEOF) {
+		_ = f.Close()
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "read failed"})
+		return
+	}
+	if _, err := f.Seek(0, io.SeekStart); err != nil {
+		_ = f.Close()
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "seek failed"})
+		return
+	}
 	h := sha256.New()
 	_, copyErr := io.Copy(h, f)
 	_ = f.Close()
@@ -210,6 +247,8 @@ func (m *Manager) handleUploadComplete(w http.ResponseWriter, r *http.Request, p
 	}
 	actualSHA := hex.EncodeToString(h.Sum(nil))
 	if u.ExpectedSHA256 != "" && !strings.EqualFold(actualSHA, u.ExpectedSHA256) {
+		_ = os.Remove(u.TempPath)
+		_ = m.store.DeleteUpload(u.ID)
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "sha256 mismatch", "actual": actualSHA})
 		return
 	}
@@ -226,7 +265,6 @@ func (m *Manager) handleUploadComplete(w http.ResponseWriter, r *http.Request, p
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "finalize failed"})
 		return
 	}
-	_ = m.store.DeleteUpload(u.ID)
 	art := store.Artifact{
 		ID:        artID,
 		OwnerRole: u.OwnerRole,
@@ -239,9 +277,11 @@ func (m *Manager) handleUploadComplete(w http.ResponseWriter, r *http.Request, p
 	}
 	if err := m.store.SaveArtifact(art); err != nil {
 		_ = os.Remove(finalPath)
-		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+		_ = m.store.DeleteUpload(u.ID)
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "failed to persist artifact"})
 		return
 	}
+	_ = m.store.DeleteUpload(u.ID)
 	view := m.View(&art, p.Role)
 	m.store.LogAudit(p.Role, p.TokenID, auth.ClientIP(r), "artifact_complete", u.TaskID, "ok", artID)
 	writeJSON(w, http.StatusCreated, view)

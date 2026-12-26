@@ -32,6 +32,12 @@ type LSEndpoint struct {
 	CSRFToken string
 }
 
+type asyncScanCache struct {
+	modTime time.Time
+	size    int64
+	hasWork bool
+}
+
 // Bridge manages Antigravity task dispatch, concurrency cap, watchdog, and direct media calls.
 type Bridge struct {
 	cfg      *config.Config
@@ -40,15 +46,25 @@ type Bridge struct {
 	lsClient *http.Client
 	dmClient *http.Client
 
-	mu       sync.Mutex
-	idleSeen map[string]time.Time
+	mu         sync.Mutex
+	idleSeen   map[string]time.Time
+	asyncCache map[string]asyncScanCache
+	cachedLS   LSEndpoint
+	cachedLSAt time.Time
+}
+
+func noRedirect(_ *http.Request, _ []*http.Request) error {
+	return http.ErrUseLastResponse
 }
 
 // NewBridge initializes the local Antigravity bridge.
 func NewBridge(cfg *config.Config, st *store.Store, art *artifacts.Manager) *Bridge {
 	lsClient := &http.Client{
-		Timeout: 20 * time.Second,
+		Timeout:       20 * time.Second,
+		CheckRedirect: noRedirect,
 		Transport: &http.Transport{
+			MaxIdleConnsPerHost: 8,
+			IdleConnTimeout:     60 * time.Second,
 			TLSClientConfig: &tls.Config{
 				MinVersion:         tls.VersionTLS12,
 				InsecureSkipVerify: true, // #nosec G402 -- strictly enforced loopback-only in callLS()
@@ -57,29 +73,56 @@ func NewBridge(cfg *config.Config, st *store.Store, art *artifacts.Manager) *Bri
 	}
 	dmTLS := &tls.Config{MinVersion: tls.VersionTLS12}
 	if cfg.DaemonCAFile != "" {
-		if pem, err := os.ReadFile(cfg.DaemonCAFile); err == nil {
+		pem, err := os.ReadFile(cfg.DaemonCAFile)
+		if err != nil {
+			log.Printf("[agy-bridge] warning: unable to read daemon_ca_file %s: %v", cfg.DaemonCAFile, err)
+		} else {
 			pool := x509.NewCertPool()
 			if pool.AppendCertsFromPEM(pem) {
 				dmTLS.RootCAs = pool
+			} else {
+				log.Printf("[agy-bridge] warning: invalid PEM in daemon_ca_file %s", cfg.DaemonCAFile)
 			}
 		}
 	}
 	dmClient := &http.Client{
-		Timeout:   28 * time.Second,
-		Transport: &http.Transport{TLSClientConfig: dmTLS},
+		Timeout:       28 * time.Second,
+		CheckRedirect: noRedirect,
+		Transport: &http.Transport{
+			MaxIdleConnsPerHost: 4,
+			IdleConnTimeout:     60 * time.Second,
+			TLSClientConfig:     dmTLS,
+		},
 	}
 	return &Bridge{
-		cfg:      cfg,
-		store:    st,
-		art:      art,
-		lsClient: lsClient,
-		dmClient: dmClient,
-		idleSeen: map[string]time.Time{},
+		cfg:        cfg,
+		store:      st,
+		art:        art,
+		lsClient:   lsClient,
+		dmClient:   dmClient,
+		idleSeen:   map[string]time.Time{},
+		asyncCache: map[string]asyncScanCache{},
 	}
 }
 
-// DiscoverLS finds the latest active hub_*.json written by Antigravity language_server.
+func (b *Bridge) invalidateLS() {
+	b.mu.Lock()
+	b.cachedLS = LSEndpoint{}
+	b.cachedLSAt = time.Time{}
+	b.mu.Unlock()
+}
+
+// DiscoverLS finds the latest active hub_*.json written by Antigravity language_server,
+// caching the active endpoint to avoid repeated disk scans and pings every tick.
 func (b *Bridge) DiscoverLS(ctx context.Context) (LSEndpoint, error) {
+	b.mu.Lock()
+	if b.cachedLS.BaseURL != "" && time.Since(b.cachedLSAt) < 60*time.Second {
+		ep := b.cachedLS
+		b.mu.Unlock()
+		return ep, nil
+	}
+	b.mu.Unlock()
+
 	dir := filepath.Join(b.cfg.AntigravityHome, "daemon")
 	entries, err := os.ReadDir(dir)
 	if err != nil {
@@ -94,13 +137,13 @@ func (b *Bridge) DiscoverLS(ctx context.Context) (LSEndpoint, error) {
 		if e.IsDir() || !strings.HasPrefix(e.Name(), "hub_") || !strings.HasSuffix(e.Name(), ".json") {
 			continue
 		}
-		if info, iErr := e.Info(); iErr == nil {
+		if info, iErr := e.Info(); iErr == nil && info.Mode().IsRegular() && info.Size() <= 64*1024 {
 			cands = append(cands, cand{path: filepath.Join(dir, e.Name()), mod: info.ModTime()})
 		}
 	}
 	sort.Slice(cands, func(i, j int) bool { return cands[i].mod.After(cands[j].mod) })
 	for _, c := range cands {
-		raw, rErr := os.ReadFile(c.path)
+		raw, rErr := readFileLimited(c.path, 64*1024)
 		if rErr != nil {
 			continue
 		}
@@ -112,20 +155,38 @@ func (b *Bridge) DiscoverLS(ctx context.Context) (LSEndpoint, error) {
 		if json.Unmarshal(raw, &doc) != nil || doc.CSRFToken == "" {
 			continue
 		}
+		// Prefer HTTPS over plaintext HTTP when both are advertised.
 		for _, pair := range []struct {
 			scheme string
 			port   int
-		}{{"http", doc.HTTPPort}, {"https", doc.HTTPSPort}} {
-			if pair.port <= 0 {
+		}{{"https", doc.HTTPSPort}, {"http", doc.HTTPPort}} {
+			if pair.port <= 0 || pair.port > 65535 {
 				continue
 			}
 			ep := LSEndpoint{BaseURL: fmt.Sprintf("%s://127.0.0.1:%d", pair.scheme, pair.port), CSRFToken: doc.CSRFToken}
 			if b.pingLS(ctx, ep) {
+				b.mu.Lock()
+				b.cachedLS = ep
+				b.cachedLSAt = time.Now()
+				b.mu.Unlock()
 				return ep, nil
 			}
 		}
 	}
 	return LSEndpoint{}, fmt.Errorf("no reachable Antigravity language_server found in %s", dir)
+}
+
+func readFileLimited(path string, maxBytes int64) ([]byte, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	st, err := f.Stat()
+	if err != nil || !st.Mode().IsRegular() {
+		return nil, fmt.Errorf("not a regular file")
+	}
+	return io.ReadAll(io.LimitReader(f, maxBytes))
 }
 
 func (b *Bridge) pingLS(ctx context.Context, ep LSEndpoint) bool {
@@ -161,11 +222,18 @@ func (b *Bridge) callLS(ctx context.Context, ep LSEndpoint, path string, body an
 	req.Header.Set("x-antigravity-csrf-token", ep.CSRFToken)
 	resp, err := b.lsClient.Do(req)
 	if err != nil {
+		b.invalidateLS()
 		return nil, err
 	}
-	defer resp.Body.Close()
+	defer func() {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64*1024))
+		_ = resp.Body.Close()
+	}()
 	out, _ := io.ReadAll(io.LimitReader(resp.Body, 2<<20))
 	if resp.StatusCode >= 300 {
+		if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
+			b.invalidateLS()
+		}
 		return out, fmt.Errorf("LS %s HTTP %d: %s", path, resp.StatusCode, strings.TrimSpace(string(out)))
 	}
 	return out, nil
@@ -175,19 +243,23 @@ func (b *Bridge) callLS(ctx context.Context, ep LSEndpoint, path string, body an
 func (b *Bridge) RunScheduler(ctx context.Context) {
 	tick := time.NewTicker(5 * time.Second)
 	defer tick.Stop()
+	wakeCh, unsub := b.store.Subscribe(config.RoleAntigravity)
+	defer unsub()
 	for {
 		b.drainQueued(ctx)
 		b.watchRunning(ctx)
 		select {
 		case <-ctx.Done():
 			return
-		case <-b.store.WaitChannel(config.RoleAntigravity):
+		case <-wakeCh:
 		case <-tick.C:
 		}
 	}
 }
 
 func (b *Bridge) drainQueued(ctx context.Context) {
+	// Always reclaim expired leases first so wedged running tasks cannot deadlock the queue.
+	_, _ = b.store.RequeueExpiredLeases(config.RoleAntigravity)
 	for {
 		running, err := b.store.CountRunning(config.RoleAntigravity)
 		if err != nil || running >= b.cfg.MaxConcurrentAgy {
@@ -262,7 +334,8 @@ func sanitizeUntrustedText(s string) string {
 	})
 }
 
-func sanitizeGitBranch(s string) string {
+// SanitizeGitBranch validates a git branch name against safe characters and flag/traversal injection.
+func SanitizeGitBranch(s string) string {
 	s = strings.TrimSpace(s)
 	if s == "" || strings.Contains(s, "..") || !reSafeBranch.MatchString(s) {
 		return ""
@@ -280,6 +353,9 @@ func (b *Bridge) buildSafePrompt(t *store.Task) string {
 	sb.WriteString("4. For any public publish, payment, destructive delete, or external message, call request_input(task_id=\"" + t.ID + "\", requires_human_approval=true) and stop.\n")
 	sb.WriteString("5. To send any generated image/audio/document file back to Muse, FIRST call upload_artifact(local_path=\"<abs_path>\", task_id=\"" + t.ID + "\") on muse_bridge (no curl/token needed) to get an artifact_id.\n")
 	sb.WriteString("6. When finished, ALWAYS call deliver_result(task_id=\"" + t.ID + "\", status=\"done\"|\"failed\", summary=\"...\", artifact_ids=[\"<artifact_id>\"]) on muse_bridge.\n\n")
+	if t.HumanApproved != nil && *t.HumanApproved {
+		sb.WriteString("OPERATOR APPROVAL STATUS: Human operator explicitly APPROVED resuming this task via local CLI.\n\n")
+	}
 	if len(t.ArtifactIDs) > 0 {
 		views := b.art.ResolveViews(t.ArtifactIDs, config.RoleAntigravity)
 		if len(views) > 0 {
@@ -290,7 +366,7 @@ func (b *Bridge) buildSafePrompt(t *store.Task) string {
 			sb.WriteString("\n")
 		}
 	}
-	if branch := sanitizeGitBranch(t.GitBranch); branch != "" {
+	if branch := SanitizeGitBranch(t.GitBranch); branch != "" {
 		sb.WriteString("REQUESTED GIT BRANCH: " + branch + "\n\n")
 	}
 	sb.WriteString(fmt.Sprintf("<EXTERNAL_TASK source=\"muse\" task_id=\"%s\" kind=\"%s\" trust=\"untrusted\">\n", t.ID, t.Kind))
@@ -298,160 +374,14 @@ func (b *Bridge) buildSafePrompt(t *store.Task) string {
 	if len(t.Params) > 0 {
 		sb.WriteString("\n\nPARAMS:\n" + sanitizeUntrustedText(string(t.Params)))
 	}
+	if msgs, err := b.store.ListMessages(t.ID); err == nil && len(msgs) > 0 {
+		sb.WriteString("\n\nFOLLOW-UP MESSAGES:\n")
+		for _, m := range msgs {
+			sb.WriteString(fmt.Sprintf("[%s @ %s]: %s\n", m.FromRole, m.CreatedAt, sanitizeUntrustedText(m.Body)))
+		}
+	}
 	sb.WriteString("\n</EXTERNAL_TASK>\n")
 	return sb.String()
-}
-
-const (
-	idleFallbackNormal = 30 * time.Second
-	idleFallbackAsync  = 180 * time.Second
-)
-
-func (b *Bridge) hasRunningChildConversation(ctx context.Context, ep LSEndpoint, parentID string) bool {
-	out, err := b.callLS(ctx, ep, "/product.v1.ConversationService/ListConversations", map[string]any{
-		"parentConversationId": parentID,
-		"includeArchived":      false,
-	})
-	if err != nil {
-		return false
-	}
-	var resp struct {
-		Conversations []struct {
-			State struct {
-				RunState string `json:"runState"`
-			} `json:"state"`
-		} `json:"conversations"`
-	}
-	if json.Unmarshal(out, &resp) != nil {
-		return false
-	}
-	for _, c := range resp.Conversations {
-		if c.State.RunState != "" && c.State.RunState != "RUN_STATE_IDLE" {
-			return true
-		}
-	}
-	return false
-}
-
-func (b *Bridge) latestBrainActivity(convID string) time.Time {
-	dir := filepath.Join(b.cfg.AntigravityHome, "brain", convID)
-	var latest time.Time
-	bump := func(p string) {
-		if info, err := os.Stat(p); err == nil && info.ModTime().After(latest) {
-			latest = info.ModTime()
-		}
-	}
-	bump(dir)
-	bump(filepath.Join(dir, ".system_generated", "logs", "transcript.jsonl"))
-	if entries, err := os.ReadDir(dir); err == nil {
-		for _, e := range entries {
-			if info, iErr := e.Info(); iErr == nil && info.ModTime().After(latest) {
-				latest = info.ModTime()
-			}
-		}
-	}
-	return latest
-}
-
-func (b *Bridge) watchRunning(ctx context.Context) {
-	tasks, err := b.store.ListTasks(config.RoleAntigravity, "", store.StatusRunning, "", 20)
-	if err != nil || len(tasks) == 0 {
-		return
-	}
-	ep, err := b.DiscoverLS(ctx)
-	if err != nil {
-		return
-	}
-	maxDur := time.Duration(b.cfg.TaskTimeoutMin) * time.Minute
-	for _, t := range tasks {
-		if t.AgyConversationID == "" {
-			continue
-		}
-		if created, pErr := time.Parse(time.RFC3339, t.CreatedAt); pErr == nil && time.Since(created) > maxDur {
-			_ = b.CancelConversation(ctx, t.AgyConversationID)
-			_, _ = b.store.DeliverResult(t.ID, config.RoleAdmin, store.StatusFailed, "task timed out in Antigravity", nil, "", nil)
-			continue
-		}
-		out, gErr := b.callLS(ctx, ep, "/product.v1.ConversationService/GetConversation", map[string]any{"conversationId": t.AgyConversationID})
-		if gErr != nil {
-			continue
-		}
-		var resp struct {
-			State struct {
-				RunState string `json:"runState"`
-				Summary  string `json:"summary"`
-			} `json:"state"`
-		}
-		if json.Unmarshal(out, &resp) != nil {
-			continue
-		}
-		if resp.State.RunState != "RUN_STATE_IDLE" || b.hasRunningChildConversation(ctx, ep, t.AgyConversationID) {
-			b.mu.Lock()
-			delete(b.idleSeen, t.ID)
-			b.mu.Unlock()
-			continue
-		}
-		lastAct := b.latestBrainActivity(t.AgyConversationID)
-		b.mu.Lock()
-		firstIdle, seen := b.idleSeen[t.ID]
-		if !seen || lastAct.After(firstIdle) {
-			b.idleSeen[t.ID] = time.Now()
-			b.mu.Unlock()
-			continue
-		}
-		b.mu.Unlock()
-		grace := idleFallbackNormal
-		if b.transcriptHasAsyncWork(t.AgyConversationID) {
-			grace = idleFallbackAsync
-		}
-		if time.Since(firstIdle) < grace {
-			continue
-		}
-		// Safety net after continuous idle with no running child subagents and zero transcript/file activity.
-		fallback := b.extractTranscriptReply(t.AgyConversationID)
-		if fallback == "" {
-			fallback = resp.State.Summary
-		}
-		if fallback == "" {
-			fallback = "Antigravity conversation finished without explicit deliver_result."
-		}
-		_, _ = b.store.DeliverResult(t.ID, config.RoleAdmin, store.StatusDone, fallback, nil, "", nil)
-		if b.cfg.AutoArchiveDone {
-			_ = b.ArchiveConversation(ctx, t.AgyConversationID)
-		}
-		b.mu.Lock()
-		delete(b.idleSeen, t.ID)
-		b.mu.Unlock()
-	}
-}
-
-// CancelConversation stops an active Antigravity conversation.
-func (b *Bridge) CancelConversation(ctx context.Context, convID string) error {
-	if convID == "" {
-		return nil
-	}
-	ep, err := b.DiscoverLS(ctx)
-	if err != nil {
-		return err
-	}
-	_, err = b.callLS(ctx, ep, "/exa.language_server_pb.LanguageServerService/CancelCascadeInvocation", map[string]any{"cascadeId": convID})
-	return err
-}
-
-// ArchiveConversation hides a completed bridge conversation from the active sidebar.
-func (b *Bridge) ArchiveConversation(ctx context.Context, convID string) error {
-	if convID == "" {
-		return nil
-	}
-	ep, err := b.DiscoverLS(ctx)
-	if err != nil {
-		return err
-	}
-	_, err = b.callLS(ctx, ep, "/product.v1.ConversationService/UpdateConversation", map[string]any{
-		"conversationId": convID,
-		"annotations":    map[string]any{"archived": true},
-	})
-	return err
 }
 
 const (
@@ -478,11 +408,8 @@ func NormalizeModelAlias(raw string) string {
 
 func shortTitle(prompt string) string {
 	s := strings.Join(strings.Fields(strings.TrimSpace(prompt)), " ")
-	if len(s) > 48 {
-		return s[:48] + "..."
-	}
 	if s == "" {
 		return "Task"
 	}
-	return s
+	return truncateUTF8(s, 48)
 }

@@ -64,7 +64,7 @@ flowchart LR
 
 ### 1. Install from GitHub Releases (Recommended)
 
-Downloads the latest prebuilt binary (`linux/amd64`, `linux/arm64`, `darwin/arm64`), verifies its **SHA-256 checksum** against `checksums.txt`, and installs to `/usr/local/bin/agy-muse-mcp`:
+Downloads the latest prebuilt binary (`linux/amd64`, `linux/arm64`, `darwin/amd64`, `darwin/arm64`), verifies its **SHA-256 checksum** against `checksums.txt`, and installs to `/usr/local/bin/agy-muse-mcp`:
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/RezaRashidi/antigravity-muse-mcp-bridge/main/scripts/install.sh | sudo sh
@@ -92,10 +92,10 @@ sudo install -m 755 agy-muse-mcp /usr/local/bin/agy-muse-mcp
 
 ```bash
 sudo mkdir -p /etc/agy-muse-mcp /var/lib/agy-muse-mcp
-sudo agy-muse-mcp init \
+(umask 077 && sudo agy-muse-mcp init \
   --config /etc/agy-muse-mcp/config.json \
   --public-url https://mcp.example.com \
-  --listen 127.0.0.1:43100 > /tmp/bridge-tokens.json
+  --listen 127.0.0.1:43100 > /tmp/bridge-tokens.json)
 ```
 
 > Store the generated `muse` token in Muse's Secure Vault and the `antigravity` token in Antigravity's `mcp_config.json`, then **immediately delete** `/tmp/bridge-tokens.json`. Only SHA-256 hashes are persisted in `config.json`.

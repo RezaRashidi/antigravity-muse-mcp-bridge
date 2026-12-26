@@ -1,5 +1,5 @@
 // Package mcp implements the Streamable HTTP MCP endpoint (POST /mcp) with protocol
-// negotiation (2025-11-25, 2025-06-18, 2025-03-26), optional principal-bound sessions, and RBAC.
+// negotiation (2025-11-25, 2025-06-18, 2025-03-26), principal-bound HMAC sessions, and RBAC.
 package mcp
 
 import (
@@ -36,9 +36,7 @@ type Server struct {
 	guard *auth.Guard
 	art   *artifacts.Manager
 	agy   *agy.Bridge
-
-	sessMu          sync.Mutex
-	revokedSessions map[string]time.Time
+	bgWG  sync.WaitGroup
 }
 
 type rpcRequest struct {
@@ -63,13 +61,17 @@ type rpcError struct {
 // NewServer constructs an MCP Streamable HTTP server.
 func NewServer(cfg *config.Config, st *store.Store, guard *auth.Guard, art *artifacts.Manager, bridge *agy.Bridge) *Server {
 	return &Server{
-		cfg:             cfg,
-		store:           st,
-		guard:           guard,
-		art:             art,
-		agy:             bridge,
-		revokedSessions: map[string]time.Time{},
+		cfg:   cfg,
+		store: st,
+		guard: guard,
+		art:   art,
+		agy:   bridge,
 	}
+}
+
+// Wait blocks until any detached background tasks (e.g. post-delivery archive) finish.
+func (s *Server) Wait() {
+	s.bgWG.Wait()
 }
 
 // RegisterRoutes mounts /mcp and /healthz cleanly without redirects.
@@ -87,6 +89,11 @@ func (s *Server) handleMCP(w http.ResponseWriter, r *http.Request) {
 		writeRPCErrorHTTP(w, http.StatusForbidden, nil, -32000, "forbidden origin")
 		return
 	}
+	ip := auth.ClientIP(r)
+	if !s.guard.AllowIPRate(ip, "mcp_ip", 120, 300) {
+		writeRPCErrorHTTP(w, http.StatusTooManyRequests, nil, -32002, "rate limit exceeded")
+		return
+	}
 	// Per Streamable HTTP spec: GET /mcp returns 405 when server does not offer SSE stream.
 	if r.Method == http.MethodGet {
 		w.Header().Set("Allow", "POST, DELETE")
@@ -95,8 +102,16 @@ func (s *Server) handleMCP(w http.ResponseWriter, r *http.Request) {
 	}
 	p, ok := s.guard.Authenticate(r)
 	if !ok {
+		if !s.guard.AllowIPRate(ip, "mcp_auth_fail", 15, 30) {
+			writeRPCErrorHTTP(w, http.StatusTooManyRequests, nil, -32002, "too many authentication failures")
+			return
+		}
 		w.Header().Set("WWW-Authenticate", `Bearer realm="agy-muse-mcp"`)
 		writeRPCErrorHTTP(w, http.StatusUnauthorized, nil, -32001, "unauthorized")
+		return
+	}
+	if !s.guard.AllowRate(p.TokenID, "mcp_req", 60, 120) {
+		writeRPCErrorHTTP(w, http.StatusTooManyRequests, nil, -32002, "rate limit exceeded")
 		return
 	}
 	if r.Method == http.MethodDelete {
@@ -109,10 +124,6 @@ func (s *Server) handleMCP(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		w.Header().Set("Allow", "POST, DELETE")
 		w.WriteHeader(http.StatusMethodNotAllowed)
-		return
-	}
-	if !s.guard.AllowRate(p.TokenID, "mcp_req", 60, 120) {
-		writeRPCErrorHTTP(w, http.StatusTooManyRequests, nil, -32002, "rate limit exceeded")
 		return
 	}
 	if sid := strings.TrimSpace(r.Header.Get("Mcp-Session-Id")); sid != "" {
@@ -193,41 +204,36 @@ func (s *Server) signSession(tokenID, exp, nonce string) string {
 }
 
 func (s *Server) validateSession(sid, tokenID string) bool {
-	s.sessMu.Lock()
-	_, revoked := s.revokedSessions[sid]
-	s.sessMu.Unlock()
-	if revoked {
-		return false
+	_, ok := s.validateSessionExp(sid, tokenID)
+	return ok
+}
+
+func (s *Server) validateSessionExp(sid, tokenID string) (int64, bool) {
+	if s.store.IsSessionRevoked(sid) {
+		return 0, false
 	}
 	parts := strings.Split(sid, "_")
 	if len(parts) != 4 || parts[0] != "ses" {
-		return false
+		return 0, false
 	}
 	expUnix, err := strconv.ParseInt(parts[1], 10, 64)
 	if err != nil || time.Now().Unix() > expUnix {
-		return false
+		return 0, false
 	}
 	want := []byte(s.signSession(tokenID, parts[1], parts[2]))
 	got := []byte(parts[3])
-	return len(want) == len(got) && subtle.ConstantTimeCompare(want, got) == 1
+	if len(want) != len(got) || subtle.ConstantTimeCompare(want, got) != 1 {
+		return 0, false
+	}
+	return expUnix, true
 }
 
 func (s *Server) deleteSession(sid, tokenID string) {
-	if !s.validateSession(sid, tokenID) {
+	expUnix, ok := s.validateSessionExp(sid, tokenID)
+	if !ok {
 		return
 	}
-	now := time.Now()
-	s.sessMu.Lock()
-	for k, exp := range s.revokedSessions {
-		if now.After(exp) {
-			delete(s.revokedSessions, k)
-		}
-	}
-	if len(s.revokedSessions) >= 4096 {
-		clear(s.revokedSessions)
-	}
-	s.revokedSessions[sid] = now.Add(30 * 24 * time.Hour)
-	s.sessMu.Unlock()
+	_ = s.store.RevokeSession(sid, expUnix)
 }
 
 func writeRPCResult(w http.ResponseWriter, id json.RawMessage, result any) {
