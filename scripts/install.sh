@@ -45,8 +45,8 @@ staged=""
 trap 'rm -rf -- "$tmpdir"; [ -n "$staged" ] && rm -f -- "$staged"' EXIT INT TERM
 
 echo "Downloading ${asset} (${VERSION})..."
-curl -fsSL --proto '=https' --tlsv1.2 -- "${base_url}/${asset}" -o "${tmpdir}/${asset}"
-curl -fsSL --proto '=https' --tlsv1.2 -- "${base_url}/checksums.txt" -o "${tmpdir}/checksums.txt"
+curl -fsSL --proto '=https' --proto-redir '=https' --tlsv1.2 -o "${tmpdir}/${asset}" -- "${base_url}/${asset}"
+curl -fsSL --proto '=https' --proto-redir '=https' --tlsv1.2 -o "${tmpdir}/checksums.txt" -- "${base_url}/checksums.txt"
 
 expected="$(awk -v target="$asset" '$2 == target {print $1; exit}' "${tmpdir}/checksums.txt")"
 if [ -z "$expected" ]; then
