@@ -279,6 +279,12 @@ func (s *Store) RequeueTask(taskID string) error {
 
 // ClaimNextQueuedTask atomically leases the oldest queued task for toRole without idle write churn.
 func (s *Store) ClaimNextQueuedTask(toRole, workerID string, leaseSec int) (*Task, error) {
+	return s.ClaimNextQueuedTaskExcluding(toRole, workerID, leaseSec, nil)
+}
+
+// ClaimNextQueuedTaskExcluding atomically leases the oldest queued task not in excludeIDs
+// so tasks in retry backoff never head-of-line block healthy queued tasks.
+func (s *Store) ClaimNextQueuedTaskExcluding(toRole, workerID string, leaseSec int, excludeIDs []string) (*Task, error) {
 	if leaseSec <= 0 {
 		leaseSec = 180
 	}
@@ -299,8 +305,19 @@ func (s *Store) ClaimNextQueuedTask(toRole, workerID string, leaseSec int) (*Tas
 	_, _ = tx.Exec(`UPDATE tasks SET status=?, claimed_by='', lease_expires_at=0, updated_at=? WHERE to_role=? AND status=? AND lease_expires_at > 0 AND lease_expires_at <= ?`,
 		StatusQueued, now, toRole, StatusRunning, nowUnix)
 
+	query := `SELECT id FROM tasks WHERE to_role=? AND status=?`
+	args := []any{toRole, StatusQueued}
+	if len(excludeIDs) > 0 {
+		ph := strings.TrimRight(strings.Repeat("?,", len(excludeIDs)), ",")
+		query += ` AND id NOT IN (` + ph + `)`
+		for _, eid := range excludeIDs {
+			args = append(args, eid)
+		}
+	}
+	query += ` ORDER BY created_at ASC LIMIT 1`
+
 	var id string
-	err = tx.QueryRow(`SELECT id FROM tasks WHERE to_role=? AND status=? ORDER BY created_at ASC LIMIT 1`, toRole, StatusQueued).Scan(&id)
+	err = tx.QueryRow(query, args...).Scan(&id)
 	if errors.Is(err, sql.ErrNoRows) {
 		_ = tx.Commit()
 		return nil, nil

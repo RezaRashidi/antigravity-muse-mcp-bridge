@@ -95,7 +95,48 @@ func (m *Manager) lockUpload(id string) func() {
 	}
 }
 
+func (m *Manager) checkFreeDisk(addBytes int64) error {
+	if m.cfg.MinFreeDiskBytes <= 0 {
+		return nil
+	}
+	avail, err := availableDiskBytes(m.cfg.ArtifactDir)
+	if err != nil || avail == 0 {
+		return nil
+	}
+	need := uint64(m.cfg.MinFreeDiskBytes)
+	if addBytes > 0 {
+		need += uint64(addBytes)
+	}
+	if avail < need {
+		return fmt.Errorf("%w: insufficient free disk space (%d bytes free)", store.ErrQuotaExceeded, avail)
+	}
+	return nil
+}
+
+func fsyncFile(path string) error {
+	f, err := os.Open(path)
+	if err != nil {
+		return err
+	}
+	syncErr := f.Sync()
+	_ = f.Close()
+	return syncErr
+}
+
+func syncDir(dir string) error {
+	d, err := os.Open(dir)
+	if err != nil {
+		return err
+	}
+	syncErr := d.Sync()
+	_ = d.Close()
+	return syncErr
+}
+
 func (m *Manager) checkDiskQuota(addBytes int64) error {
+	if err := m.checkFreeDisk(addBytes); err != nil {
+		return err
+	}
 	if addBytes <= 0 || m.cfg.MaxArtifactDiskBytes <= 0 {
 		return nil
 	}
@@ -226,6 +267,8 @@ func (m *Manager) SaveReader(ownerRole, taskID, filename, mimeType string, r io.
 	tmpPath = ""
 	now := time.Now()
 	_ = os.Chtimes(finalPath, now, now)
+	_ = fsyncFile(finalPath)
+	_ = syncDir(filepath.Dir(finalPath))
 
 	art := store.Artifact{
 		ID:        id,

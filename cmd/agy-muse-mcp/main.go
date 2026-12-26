@@ -85,11 +85,15 @@ func cmdServe(args []string) error {
 	defer st.Close()
 
 	guard := auth.NewGuard(cfg)
+	guard.SetTaskActiveChecker(func(taskID string) bool {
+		t, gErr := st.GetTask(taskID)
+		return gErr == nil && t.Status == store.StatusRunning
+	})
 	artMgr, err := artifacts.NewManager(cfg, st, guard)
 	if err != nil {
 		return err
 	}
-	bridge := agy.NewBridge(cfg, st, artMgr)
+	bridge := agy.NewBridge(cfg, st, artMgr, guard)
 	mcpSrv := mcp.NewServer(cfg, st, guard, artMgr, bridge)
 
 	mux := http.NewServeMux()

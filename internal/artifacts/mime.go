@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/gabriel-vasile/mimetype"
 )
@@ -82,6 +83,19 @@ func normalizeAllowedMIME(raw string, sniff []byte) (string, string, bool) {
 	return base, ext, true
 }
 
+func isValidADTS(b []byte) bool {
+	if len(b) < 7 || b[0] != 0xFF || (b[1]&0xF6) != 0xF0 {
+		return false
+	}
+	// Reject reserved sampling frequency index (0x0F) and implausible frame length (<7 bytes).
+	sfIdx := (b[2] >> 2) & 0x0F
+	if sfIdx == 0x0F {
+		return false
+	}
+	frameLen := (int(b[3]&0x03) << 11) | (int(b[4]) << 3) | int(b[5]>>5)
+	return frameLen >= 7
+}
+
 func matchesDetectedAndSafe(want string, b []byte) bool {
 	detected := detectMIME(b)
 	switch want {
@@ -91,8 +105,10 @@ func matchesDetectedAndSafe(want string, b []byte) bool {
 		return detected == "audio/wav" || detected == "audio/x-wav"
 	case "audio/mpeg", "audio/mp3":
 		return detected == "audio/mpeg" || detected == "audio/mp3"
-	case "audio/mp4", "audio/x-m4a", "video/mp4":
-		return detected == "audio/mp4" || detected == "audio/x-m4a" || detected == "video/mp4"
+	case "audio/mp4", "audio/x-m4a":
+		return detected == "audio/mp4" || detected == "audio/x-m4a"
+	case "video/mp4":
+		return detected == "video/mp4"
 	case "video/quicktime":
 		return detected == "video/quicktime" || detected == "video/mp4"
 	case "audio/ogg":
@@ -101,15 +117,29 @@ func matchesDetectedAndSafe(want string, b []byte) bool {
 		if detected == "audio/aac" {
 			return true
 		}
-		// ADTS AAC frames occasionally classify as octet-stream on very short buffers.
-		return len(b) >= 7 && b[0] == 0xFF && (b[1]&0xF6) == 0xF0
+		return isValidADTS(b)
 	default:
 		return detected == want
 	}
 }
 
+func isValidUTF8Window(b []byte) bool {
+	if utf8.Valid(b) {
+		return true
+	}
+	// Allow up to 3 trailing bytes split mid-rune only when the sniff buffer is full.
+	if len(b) == sniffWindow {
+		for trim := 1; trim <= 3 && trim < len(b); trim++ {
+			if utf8.Valid(b[:len(b)-trim]) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func isSafeTextPayload(mimeType, detected string, b []byte) bool {
-	if bytes.IndexByte(b, 0) >= 0 {
+	if bytes.IndexByte(b, 0) >= 0 || !isValidUTF8Window(b) {
 		return false
 	}
 	// Reject any binary/archive/executable/SVG/HTML/JS detection from mimetype or net/http.

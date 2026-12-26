@@ -314,6 +314,7 @@ func TestConcurrentIdempotencyAndAuthHardening(t *testing.T) {
 	pubCfg.PublicURL = "https://mcp.example.com"
 	pubGuard := auth.NewGuard(&pubCfg)
 	req := httptest.NewRequest(http.MethodPost, "/mcp", nil)
+	req.Host = "mcp.example.com"
 	req.Header.Set("Origin", "http://localhost:3000")
 	if pubGuard.CheckOrigin(req) {
 		t.Fatal("public HTTPS deployment must reject http://localhost Origin")

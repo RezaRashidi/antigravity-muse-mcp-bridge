@@ -1,0 +1,107 @@
+package artifacts
+
+import (
+	"bytes"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"testing"
+	"time"
+
+	"agy-muse-mcp/internal/auth"
+	"agy-muse-mcp/internal/config"
+	"agy-muse-mcp/internal/store"
+)
+
+func TestMIMEHardeningReaperConfinementAndScopedUploadSession(t *testing.T) {
+	// 1. Invalid ADTS sampling-frequency index (0x0F) must be rejected.
+	badADTS := []byte{0xFF, 0xF1, 0x3C, 0x40, 0x00, 0xDF, 0xFC}
+	if isValidADTS(badADTS) {
+		t.Fatal("isValidADTS must reject reserved sampling frequency index 0x0F")
+	}
+	// 2. Invalid UTF-8 bytes disguised as text/plain must be rejected.
+	if _, _, ok := normalizeAllowedMIME("text/plain", []byte{0xC3, 0x28, 'h', 'i'}); ok {
+		t.Fatal("invalid UTF-8 must be rejected for text/plain")
+	}
+
+	// 3. removeManagedFile refuses paths outside ArtifactDir/<sub>.
+	dir := t.TempDir()
+	cfgVal := config.DefaultConfig()
+	cfg := &cfgVal
+	cfg.DBPath = filepath.Join(dir, "state.db")
+	cfg.ArtifactDir = filepath.Join(dir, "artifacts")
+	cfg.SigningSecret = config.RandomHex(32)
+	cfg.MinFreeDiskBytes = 1024
+	st, err := store.Open(cfg.DBPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	guard := auth.NewGuard(cfg)
+	mgr, err := NewManager(cfg, st, guard)
+	if err != nil {
+		t.Fatal(err)
+	}
+	outside := filepath.Join(dir, "keep.txt")
+	_ = os.WriteFile(outside, []byte("keep"), 0o600)
+	if err := mgr.removeManagedFile("files", outside); err == nil {
+		t.Fatal("removeManagedFile must refuse path outside ArtifactDir/files")
+	}
+	if _, err := os.Stat(outside); err != nil {
+		t.Fatal("outside file must not be deleted")
+	}
+
+	// 4. Scoped task token for taskA cannot access or complete upload session owned by taskB.
+	tkA, _, _ := st.CreateTask(store.CreateTaskInput{FromRole: config.RoleMuse, ToRole: config.RoleAntigravity, Kind: "general", Prompt: "A"})
+	tkB, _, _ := st.CreateTask(store.CreateTaskInput{FromRole: config.RoleMuse, ToRole: config.RoleAntigravity, Kind: "general", Prompt: "B"})
+	_, _ = st.ClaimNextQueuedTask(config.RoleAntigravity, "agy-bridge", 180)
+	_, _ = st.ClaimNextQueuedTask(config.RoleAntigravity, "agy-bridge", 180)
+	guard.SetTaskActiveChecker(func(id string) bool { return id == tkA.ID || id == tkB.ID })
+
+	mux := http.NewServeMux()
+	mgr.RegisterRoutes(mux)
+	ts := httptest.NewServer(mux)
+	defer ts.Close()
+	cfg.PublicURL = ts.URL
+
+	tokA := guard.MintTaskToken(tkA.ID, 5*time.Minute)
+	tokB := guard.MintTaskToken(tkB.ID, 5*time.Minute)
+	initBody, _ := json.Marshal(map[string]any{"filename": "b.txt", "mime_type": "text/plain", "total_size": 5, "task_id": tkB.ID})
+	req, _ := http.NewRequest(http.MethodPost, ts.URL+"/artifacts/uploads", bytes.NewReader(initBody))
+	req.Header.Set("Authorization", "Bearer "+tokB)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out map[string]any
+	_ = json.NewDecoder(resp.Body).Decode(&out)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("expected 201 init for taskB, got %d %v", resp.StatusCode, out)
+	}
+	uplURL := out["upload_url"].(string)
+
+	// Task A token attempts HEAD, PUT, and /complete on Task B's upload session -> all MUST return 403.
+	for _, tc := range []struct {
+		method string
+		url    string
+		body   []byte
+	}{
+		{http.MethodHead, uplURL, nil},
+		{http.MethodPut, uplURL + "?offset=0", []byte("hello")},
+		{http.MethodPost, uplURL + "/complete", nil},
+	} {
+		r2, _ := http.NewRequest(tc.method, tc.url, bytes.NewReader(tc.body))
+		r2.Header.Set("Authorization", "Bearer "+tokA)
+		res2, err := http.DefaultClient.Do(r2)
+		if err != nil {
+			t.Fatal(err)
+		}
+		res2.Body.Close()
+		if res2.StatusCode != http.StatusForbidden {
+			t.Fatalf("expected 403 for cross-task %s %s, got %d", tc.method, tc.url, res2.StatusCode)
+		}
+	}
+}

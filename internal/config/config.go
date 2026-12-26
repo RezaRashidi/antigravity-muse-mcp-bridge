@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -66,6 +67,7 @@ type Config struct {
 	MaxArtifactBytes           int64                    `json:"max_artifact_bytes"`
 	ArtifactRetentionDays      int                      `json:"artifact_retention_days"`
 	MaxArtifactDiskBytes       int64                    `json:"max_artifact_disk_bytes"`
+	MinFreeDiskBytes           int64                    `json:"min_free_disk_bytes,omitempty"`
 	DaemonURL                  string                   `json:"daemon_url"`
 	DaemonCAFile               string                   `json:"daemon_ca_file"`
 	DaemonMediaDir             string                   `json:"daemon_media_dir,omitempty"`
@@ -92,6 +94,7 @@ func DefaultConfig() Config {
 		MaxArtifactBytes:      500 * 1024 * 1024, // 500 MiB
 		ArtifactRetentionDays: 7,
 		MaxArtifactDiskBytes:  5 * 1024 * 1024 * 1024, // 5 GiB
+		MinFreeDiskBytes:      512 * 1024 * 1024,      // 512 MiB safety floor on artifact filesystem
 		DaemonURL:             "https://127.0.0.1:41999",
 		DaemonCAFile:          "/root/.config/antigravity/local_ca_bundle.pem",
 		AntigravityHome:       "/root/.gemini/antigravity",
@@ -111,11 +114,20 @@ func Load(path string) (*Config, error) {
 	}
 	cfg.ApplyDefaults()
 	// Support systemd LoadCredential=signing_secret:... without keeping the key in config.json.
+	// If the credential file exists, fail closed on read errors or empty content instead of silently falling back.
 	if credDir := strings.TrimSpace(os.Getenv("CREDENTIALS_DIRECTORY")); credDir != "" {
-		if secretBytes, sErr := os.ReadFile(filepath.Join(credDir, "signing_secret")); sErr == nil {
-			if s := strings.TrimSpace(string(secretBytes)); s != "" {
-				cfg.SigningSecret = s
+		credPath := filepath.Join(credDir, "signing_secret")
+		secretBytes, sErr := os.ReadFile(credPath)
+		if sErr != nil {
+			if !errors.Is(sErr, os.ErrNotExist) {
+				return nil, fmt.Errorf("read credential signing_secret: %w", sErr)
 			}
+		} else {
+			s := strings.TrimSpace(string(secretBytes))
+			if s == "" {
+				return nil, fmt.Errorf("credential signing_secret is empty")
+			}
+			cfg.SigningSecret = s
 		}
 	}
 	return &cfg, nil
@@ -173,6 +185,9 @@ func (c *Config) ApplyDefaults() {
 	}
 	if c.MaxArtifactDiskBytes <= 0 {
 		c.MaxArtifactDiskBytes = def.MaxArtifactDiskBytes
+	}
+	if c.MinFreeDiskBytes <= 0 {
+		c.MinFreeDiskBytes = def.MinFreeDiskBytes
 	}
 	if strings.TrimSpace(c.DaemonURL) == "" {
 		c.DaemonURL = def.DaemonURL

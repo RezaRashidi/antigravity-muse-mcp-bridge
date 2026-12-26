@@ -27,6 +27,13 @@ func (b *Bridge) GenerateImage(ctx context.Context, ownerRole, prompt, aspectRat
 	if strings.HasPrefix(strings.ToLower(b.cfg.DaemonURL), "https://") && b.dmErr != nil {
 		return nil, b.dmErr
 	}
+	// Bound concurrent image generations so peak JSON/base64 memory stays well below MemoryMax.
+	select {
+	case b.imgSem <- struct{}{}:
+		defer func() { <-b.imgSem }()
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
 	reqBody := map[string]any{"prompt": prompt}
 	if strings.TrimSpace(aspectRatio) != "" {
 		reqBody["aspect_ratio"] = strings.TrimSpace(aspectRatio)

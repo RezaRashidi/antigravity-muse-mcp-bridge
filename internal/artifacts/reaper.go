@@ -5,10 +5,21 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"agy-muse-mcp/internal/store"
 )
+
+func (m *Manager) removeManagedFile(sub, path string) error {
+	baseDir := filepath.Clean(filepath.Join(m.cfg.ArtifactDir, sub))
+	cleanPath := filepath.Clean(path)
+	rel, err := filepath.Rel(baseDir, cleanPath)
+	if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(os.PathSeparator)) {
+		return os.ErrPermission
+	}
+	return os.Remove(cleanPath)
+}
 
 // RunReaper periodically deletes expired artifacts, stale uploads, orphaned files,
 // expired revoked sessions, old audit/task entries, and enforces the total disk cap.
@@ -34,7 +45,7 @@ func (m *Manager) ReapOnce() {
 			// Re-verify still stale under the per-upload lock.
 			if cur, gErr := m.store.GetUpload(u.ID); gErr == nil {
 				if ut, pErr := time.Parse(time.RFC3339, cur.UpdatedAt); pErr == nil && time.Since(ut) >= 6*time.Hour {
-					if rErr := os.Remove(cur.TempPath); rErr == nil || errors.Is(rErr, os.ErrNotExist) {
+					if rErr := m.removeManagedFile("tmp", cur.TempPath); rErr == nil || errors.Is(rErr, os.ErrNotExist) {
 						_ = m.store.DeleteUpload(cur.ID)
 					}
 				}
@@ -51,7 +62,7 @@ func (m *Manager) ReapOnce() {
 		for _, a := range arts {
 			ct, pErr := time.Parse(time.RFC3339, a.CreatedAt)
 			if pErr == nil && ct.Before(cutoff) {
-				if rErr := os.Remove(a.DiskPath); rErr == nil || errors.Is(rErr, os.ErrNotExist) {
+				if rErr := m.removeManagedFile("files", a.DiskPath); rErr == nil || errors.Is(rErr, os.ErrNotExist) {
 					deleteIDs = append(deleteIDs, a.ID)
 				}
 				continue
@@ -63,7 +74,7 @@ func (m *Manager) ReapOnce() {
 			if totalBytes <= m.cfg.MaxArtifactDiskBytes {
 				break
 			}
-			if rErr := os.Remove(a.DiskPath); rErr == nil || errors.Is(rErr, os.ErrNotExist) {
+			if rErr := m.removeManagedFile("files", a.DiskPath); rErr == nil || errors.Is(rErr, os.ErrNotExist) {
 				deleteIDs = append(deleteIDs, a.ID)
 				totalBytes -= a.SizeBytes
 			}

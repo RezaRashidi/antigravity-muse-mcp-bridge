@@ -40,7 +40,7 @@ func TestWatchRunningDoesNotPrematurelyArchiveDuringSubagentIdle(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	bridge := NewBridge(cfg, st, art)
+	bridge := NewBridge(cfg, st, art, nil)
 
 	var archivedCalls atomic.Int32
 	var childRunning atomic.Bool
@@ -148,7 +148,7 @@ func TestDispatchDefaultModelAndFlashFallback(t *testing.T) {
 	}
 	defer st.Close()
 	art, _ := artifacts.NewManager(cfg, st, auth.NewGuard(cfg))
-	bridge := NewBridge(cfg, st, art)
+	bridge := NewBridge(cfg, st, art, nil)
 
 	var seenModels []string
 	mockLS := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -256,7 +256,7 @@ func TestUTF8TruncationTimeoutLeaseRequeueAndRedirectBlock(t *testing.T) {
 	}
 	defer st.Close()
 	art, _ := artifacts.NewManager(cfg, st, auth.NewGuard(cfg))
-	bridge := NewBridge(cfg, st, art)
+	bridge := NewBridge(cfg, st, art, nil)
 
 	// 2. Resume prompt must include operator approval status and follow-up messages.
 	tk, _, err := st.CreateTask(store.CreateTaskInput{
@@ -329,7 +329,7 @@ func TestAuditFixesBridgeAndWatchdog(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	bridge := NewBridge(cfg, st, art)
+	bridge := NewBridge(cfg, st, art, nil)
 
 	// 1. Fail-closed on empty AllowedProjects when AllowUnscopedWorkspace is false.
 	tk, _, err := st.CreateTask(store.CreateTaskInput{
@@ -425,7 +425,7 @@ func TestRound2BridgeRetryBackoffAndNonHTTPFallback(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	bridge := NewBridge(cfg, st, art)
+	bridge := NewBridge(cfg, st, art, nil)
 	bridge.retryBaseDelay = 40 * time.Millisecond
 
 	// 1. Transport error on CreateConversation must NOT trigger a redundant flash fallback call.

@@ -71,6 +71,7 @@ type Bridge struct {
 	lsClient *http.Client
 	dmClient *http.Client
 	dmErr    error
+	imgSem   chan struct{}
 
 	discoverMu      sync.Mutex
 	mu              sync.Mutex
@@ -86,8 +87,8 @@ func noRedirect(_ *http.Request, _ []*http.Request) error {
 	return http.ErrUseLastResponse
 }
 
-// NewBridge initializes the local Antigravity bridge.
-func NewBridge(cfg *config.Config, st *store.Store, art *artifacts.Manager) *Bridge {
+// NewBridge initializes the local Antigravity bridge reusing the shared auth.Guard.
+func NewBridge(cfg *config.Config, st *store.Store, art *artifacts.Manager, guard *auth.Guard) *Bridge {
 	lsClient := &http.Client{
 		Timeout:       20 * time.Second,
 		CheckRedirect: noRedirect,
@@ -126,14 +127,18 @@ func NewBridge(cfg *config.Config, st *store.Store, art *artifacts.Manager) *Bri
 			TLSClientConfig:     dmTLS,
 		},
 	}
+	if guard == nil {
+		guard = auth.NewGuard(cfg)
+	}
 	return &Bridge{
 		cfg:             cfg,
 		store:           st,
 		art:             art,
-		guard:           auth.NewGuard(cfg),
+		guard:           guard,
 		lsClient:        lsClient,
 		dmClient:        dmClient,
 		dmErr:           dmErr,
+		imgSem:          make(chan struct{}, 2),
 		idleSeen:        map[string]time.Time{},
 		asyncCache:      map[string]asyncScanCache{},
 		dispatchRetries: map[string]dispatchRetryState{},
@@ -299,9 +304,13 @@ func (b *Bridge) RunScheduler(ctx context.Context) {
 	defer tick.Stop()
 	wakeCh, unsub := b.store.Subscribe(config.RoleAntigravity)
 	defer unsub()
+	var lastWatch time.Time
 	for {
 		b.drainQueued(ctx)
-		b.watchRunning(ctx)
+		if time.Since(lastWatch) >= 5*time.Second {
+			b.watchRunning(ctx)
+			lastWatch = time.Now()
+		}
 		select {
 		case <-ctx.Done():
 			return
@@ -325,15 +334,17 @@ func (b *Bridge) drainQueued(ctx context.Context) {
 		if err != nil || running >= b.cfg.MaxConcurrentAgy {
 			return
 		}
-		t, err := b.store.ClaimNextQueuedTask(config.RoleAntigravity, "agy-bridge", b.cfg.TaskTimeoutMin*60+60)
-		if err != nil || t == nil {
-			return
-		}
+		now := time.Now()
+		var backoffIDs []string
 		b.mu.Lock()
-		rs := b.dispatchRetries[t.ID]
+		for id, rs := range b.dispatchRetries {
+			if !rs.nextAt.IsZero() && now.Before(rs.nextAt) {
+				backoffIDs = append(backoffIDs, id)
+			}
+		}
 		b.mu.Unlock()
-		if !rs.nextAt.IsZero() && time.Now().Before(rs.nextAt) {
-			_ = b.store.RequeueTask(t.ID)
+		t, err := b.store.ClaimNextQueuedTaskExcluding(config.RoleAntigravity, "agy-bridge", b.cfg.TaskTimeoutMin*60+60, backoffIDs)
+		if err != nil || t == nil {
 			return
 		}
 		if err := b.dispatchTask(ctx, t); err != nil {
@@ -352,7 +363,7 @@ func (b *Bridge) drainQueued(ctx context.Context) {
 				b.mu.Unlock()
 				if attempts < maxDispatchRetries {
 					_ = b.store.RequeueTask(t.ID)
-					return
+					continue
 				}
 			}
 			b.mu.Lock()

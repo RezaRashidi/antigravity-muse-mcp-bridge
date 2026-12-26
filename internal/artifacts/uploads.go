@@ -89,6 +89,10 @@ func (m *Manager) handleUploadInit(w http.ResponseWriter, r *http.Request) {
 		ExpectedSHA256: strings.ToLower(strings.TrimSpace(in.ExpectedSHA256)),
 		TempPath:       tmpPath,
 	}
+	if err := m.checkFreeDisk(in.TotalSize); err != nil {
+		writeJSON(w, http.StatusInsufficientStorage, map[string]any{"error": err.Error()})
+		return
+	}
 	if err := m.store.CreateUploadAtomic(u, maxActiveUploadsRole, m.cfg.MaxArtifactDiskBytes); err != nil {
 		switch {
 		case errors.Is(err, store.ErrTooManyUploads):
@@ -160,6 +164,10 @@ func (m *Manager) handleUploadByID(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusForbidden, map[string]any{"error": "forbidden"})
 		return
 	}
+	if p.ScopedTaskID != "" && u.TaskID != p.ScopedTaskID {
+		writeJSON(w, http.StatusForbidden, map[string]any{"error": "forbidden"})
+		return
+	}
 	if r.Method == http.MethodHead || r.Method == http.MethodGet {
 		w.Header().Set("Upload-Offset", strconv.FormatInt(u.ReceivedBytes, 10))
 		w.Header().Set("Upload-Length", strconv.FormatInt(u.TotalSize, 10))
@@ -215,6 +223,9 @@ func (m *Manager) handleUploadByID(w http.ResponseWriter, r *http.Request) {
 		sniff = &limitedCollector{max: sniffWindow}
 		writers = append(writers, sniff)
 	}
+
+	rc := http.NewResponseController(w)
+	_ = rc.SetReadDeadline(time.Now().Add(5 * time.Minute))
 
 	body := http.MaxBytesReader(w, r.Body, limit)
 	n, err := io.Copy(io.MultiWriter(writers...), body)
@@ -281,6 +292,10 @@ func (m *Manager) handleUploadComplete(w http.ResponseWriter, r *http.Request, p
 		return
 	}
 	if u.OwnerRole != p.Role && p.Role != config.RoleAdmin {
+		writeJSON(w, http.StatusForbidden, map[string]any{"error": "forbidden"})
+		return
+	}
+	if p.ScopedTaskID != "" && u.TaskID != p.ScopedTaskID {
 		writeJSON(w, http.StatusForbidden, map[string]any{"error": "forbidden"})
 		return
 	}
@@ -357,6 +372,15 @@ func (m *Manager) handleUploadComplete(w http.ResponseWriter, r *http.Request, p
 	// Refresh mtime on finalized file so the orphan reaper never mistakes a long upload for an old orphan.
 	now := time.Now()
 	_ = os.Chtimes(finalPath, now, now)
+	if err := fsyncFile(finalPath); err != nil {
+		if rErr := os.Rename(finalPath, u.TempPath); rErr != nil {
+			_ = os.Remove(finalPath)
+			_ = m.store.DeleteUpload(u.ID)
+		}
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "failed to flush artifact"})
+		return
+	}
+	_ = syncDir(filepath.Dir(finalPath))
 
 	art := store.Artifact{
 		ID:        artID,

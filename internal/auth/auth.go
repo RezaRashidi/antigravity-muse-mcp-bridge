@@ -1,5 +1,5 @@
-// Package auth provides constant-time Bearer auth, ephemeral task tokens,
-// CrossOriginProtection, standard token-bucket rate limiting, and secret redaction.
+// Package auth provides constant-time Bearer auth, ephemeral task tokens, Host/Origin
+// CrossOriginProtection, isolated standard rate limiters, and secret redaction.
 package auth
 
 import (
@@ -14,6 +14,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	lru "github.com/hashicorp/golang-lru/v2"
@@ -23,9 +24,12 @@ import (
 )
 
 const (
-	maxIPBuckets    = 4096
-	maxTokenBuckets = 1024
+	maxIPBuckets       = 4096
+	maxAuthFailBuckets = 2048
+	maxTokenBuckets    = 1024
 )
+
+var reSafeTaskID = regexp.MustCompile(`^[A-Za-z0-9_-]{1,128}$`)
 
 // Principal identifies an authenticated caller.
 // When ScopedTaskID is non-empty, access is strictly confined to that single task.
@@ -43,20 +47,23 @@ type hashedToken struct {
 	hash  [32]byte
 }
 
-// Guard authenticates requests, checks Origin/Sec-Fetch-Site via http.CrossOriginProtection,
-// and enforces isolated per-token and per-IP rate limits backed by golang.org/x/time/rate.
+// Guard authenticates requests, validates Host/Origin/Sec-Fetch-Site via http.CrossOriginProtection,
+// and enforces isolated per-token, per-IP, and auth-fail rate limits backed by golang.org/x/time/rate.
 type Guard struct {
 	allowedOrigins     map[string]bool
+	allowedHosts       map[string]bool
 	allowLoopback      bool
 	trustedProxyHeader string
 	signingSecret      []byte
 	cop                *http.CrossOriginProtection
+	taskActiveFn       atomic.Pointer[func(string) bool]
 
 	tokenMu sync.RWMutex
 	tokens  []hashedToken
 
-	tokBuckets *lru.Cache[string, *rate.Limiter]
-	ipBuckets  *lru.Cache[string, *rate.Limiter]
+	tokBuckets      *lru.Cache[string, *rate.Limiter]
+	ipBuckets       *lru.Cache[string, *rate.Limiter]
+	authFailBuckets *lru.Cache[string, *rate.Limiter]
 
 	waitMu          sync.Mutex
 	waitConcurrency map[string]int
@@ -65,6 +72,11 @@ type Guard struct {
 // NewGuard initializes a Guard from config.
 func NewGuard(cfg *config.Config) *Guard {
 	origins := map[string]bool{}
+	hosts := map[string]bool{
+		"127.0.0.1": true,
+		"localhost": true,
+		"::1":       true,
+	}
 	allowLoopback := false
 	cop := http.NewCrossOriginProtection()
 	if u, err := url.Parse(cfg.PublicURL); err == nil && u.Scheme != "" && u.Host != "" {
@@ -72,6 +84,7 @@ func NewGuard(cfg *config.Config) *Guard {
 		origins[origin] = true
 		_ = cop.AddTrustedOrigin(origin)
 		host := strings.ToLower(u.Hostname())
+		hosts[host] = true
 		allowLoopback = host == "127.0.0.1" || host == "localhost" || host == "::1"
 	}
 	proxyHdr := strings.ToLower(strings.TrimSpace(cfg.TrustedProxyHeader))
@@ -80,12 +93,14 @@ func NewGuard(cfg *config.Config) *Guard {
 	}
 	tokCache, _ := lru.New[string, *rate.Limiter](maxTokenBuckets)
 	ipCache, _ := lru.New[string, *rate.Limiter](maxIPBuckets)
+	afCache, _ := lru.New[string, *rate.Limiter](maxAuthFailBuckets)
 	var secret []byte
 	if strings.TrimSpace(cfg.SigningSecret) != "" {
 		secret = []byte(cfg.SigningSecret)
 	}
 	return &Guard{
 		allowedOrigins:     origins,
+		allowedHosts:       hosts,
 		allowLoopback:      allowLoopback,
 		trustedProxyHeader: proxyHdr,
 		signingSecret:      secret,
@@ -93,11 +108,21 @@ func NewGuard(cfg *config.Config) *Guard {
 		tokens:             compileTokens(cfg.Tokens),
 		tokBuckets:         tokCache,
 		ipBuckets:          ipCache,
+		authFailBuckets:    afCache,
 		waitConcurrency:    map[string]int{},
 	}
 }
 
-// CrossOriginProtection exposes the configured stdlib protection handler for MCP SDK integration.
+// SetTaskActiveChecker registers a callback used to reject ephemeral amt.* tokens once their task leaves running.
+func (g *Guard) SetTaskActiveChecker(fn func(taskID string) bool) {
+	if fn == nil {
+		g.taskActiveFn.Store(nil)
+		return
+	}
+	g.taskActiveFn.Store(&fn)
+}
+
+// CrossOriginProtection exposes the configured stdlib protection handler.
 func (g *Guard) CrossOriginProtection() *http.CrossOriginProtection {
 	return g.cop
 }
@@ -120,12 +145,7 @@ func compileTokens(records []config.TokenRecord) []hashedToken {
 		}
 		var h [32]byte
 		copy(h[:], b)
-		out = append(out, hashedToken{
-			id:    id,
-			role:  role,
-			label: rec.Label,
-			hash:  h,
-		})
+		out = append(out, hashedToken{id: id, role: role, label: rec.Label, hash: h})
 	}
 	return out
 }
@@ -141,7 +161,7 @@ func (g *Guard) ReloadTokens(tokens []config.TokenRecord) {
 // MintTaskToken issues a short-lived HMAC-SHA256 Bearer token scoped strictly to one Antigravity task.
 func (g *Guard) MintTaskToken(taskID string, ttl time.Duration) string {
 	taskID = strings.TrimSpace(taskID)
-	if len(g.signingSecret) == 0 || taskID == "" || strings.Contains(taskID, "_") && !strings.HasPrefix(taskID, "tsk_") {
+	if len(g.signingSecret) == 0 || !reSafeTaskID.MatchString(taskID) {
 		return ""
 	}
 	if ttl <= 0 {
@@ -164,7 +184,7 @@ func (g *Guard) verifyTaskToken(raw string) (Principal, bool) {
 		return Principal{}, false
 	}
 	parts := strings.Split(raw, ".")
-	if len(parts) != 5 || parts[1] == "" {
+	if len(parts) != 5 || !reSafeTaskID.MatchString(parts[1]) {
 		return Principal{}, false
 	}
 	expUnix, err := strconv.ParseInt(parts[2], 10, 64)
@@ -174,6 +194,9 @@ func (g *Guard) verifyTaskToken(raw string) (Principal, bool) {
 	want := []byte(g.signTaskToken(parts[1], parts[2], parts[3]))
 	got := []byte(strings.ToLower(parts[4]))
 	if len(want) != len(got) || subtle.ConstantTimeCompare(want, got) != 1 {
+		return Principal{}, false
+	}
+	if fnPtr := g.taskActiveFn.Load(); fnPtr != nil && !(*fnPtr)(parts[1]) {
 		return Principal{}, false
 	}
 	return Principal{
@@ -211,16 +234,29 @@ func (g *Guard) Authenticate(r *http.Request) (Principal, bool) {
 	if matched == nil {
 		return Principal{}, false
 	}
-	return Principal{
-		TokenID: matched.id,
-		Role:    matched.role,
-		Label:   matched.label,
-	}, true
+	return Principal{TokenID: matched.id, Role: matched.role, Label: matched.label}, true
 }
 
-// CheckOrigin enforces Fetch-Metadata (Sec-Fetch-Site) via http.CrossOriginProtection
-// plus strict Origin allowlisting to prevent DNS rebinding and CSRF.
+// CheckHost blocks DNS-rebinding requests carrying unexpected Host headers behind reverse proxies.
+func (g *Guard) CheckHost(r *http.Request) bool {
+	rawHost := strings.TrimSpace(r.Host)
+	if rawHost == "" {
+		return false
+	}
+	host := rawHost
+	if h, _, err := net.SplitHostPort(rawHost); err == nil {
+		host = h
+	}
+	host = strings.ToLower(strings.Trim(host, "[]"))
+	return g.allowedHosts[host]
+}
+
+// CheckOrigin enforces Host validation, Fetch-Metadata (Sec-Fetch-Site) via http.CrossOriginProtection,
+// and strict Origin allowlisting to prevent DNS rebinding and CSRF.
 func (g *Guard) CheckOrigin(r *http.Request) bool {
+	if !g.CheckHost(r) {
+		return false
+	}
 	if r.Header.Get("Sec-Fetch-Site") != "" {
 		if err := g.cop.Check(r); err != nil {
 			origin := strings.TrimSpace(r.Header.Get("Origin"))
@@ -265,6 +301,11 @@ func (g *Guard) AllowIPRate(ip, scope string, maxBurst float64, refillPerMin flo
 	return allowLRU(g.ipBuckets, normalizeRateIP(ip)+":"+scope, maxBurst, refillPerMin)
 }
 
+// AllowAuthFailRate checks an isolated LRU cache for brute-force auth lockouts so normal traffic cannot evict it.
+func (g *Guard) AllowAuthFailRate(ip string, maxBurst float64, refillPerMin float64) bool {
+	return allowLRU(g.authFailBuckets, normalizeRateIP(ip), maxBurst, refillPerMin)
+}
+
 func allowLRU(cache *lru.Cache[string, *rate.Limiter], key string, maxBurst float64, refillPerMin float64) bool {
 	now := time.Now()
 	limRate := rate.Limit(refillPerMin / 60.0)
@@ -290,7 +331,6 @@ func normalizeRateIP(raw string) string {
 	if v4 := ip.To4(); v4 != nil {
 		return v4.String()
 	}
-	// Group IPv6 clients by /64 allocation to prevent trivial subnet-rotation rate-limit bypasses.
 	return ip.Mask(net.CIDRMask(64, 128)).String() + "/64"
 }
 
@@ -323,14 +363,12 @@ func (g *Guard) AcquireWaitSlot(tokenID string, maxConcurrent int) (func(), bool
 	}, true
 }
 
-// ClientIP extracts the client IP using Guard's explicitly configured trusted proxy header
-// when the direct peer is a trusted loopback reverse proxy.
+// ClientIP extracts the client IP using Guard's configured trusted proxy header on loopback peers.
 func (g *Guard) ClientIP(r *http.Request) string {
 	return extractClientIP(r, g.trustedProxyHeader)
 }
 
-// ClientIP extracts the client IP using the rightmost valid X-Forwarded-For hop
-// only when the direct peer is a trusted loopback reverse proxy.
+// ClientIP extracts the client IP using the rightmost valid X-Forwarded-For hop on loopback peers.
 func ClientIP(r *http.Request) string {
 	return extractClientIP(r, "x-forwarded-for")
 }

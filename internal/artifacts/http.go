@@ -71,6 +71,10 @@ func (m *Manager) handleArtifactsRoot(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusRequestEntityTooLarge, map[string]any{"error": "file exceeds 32 MiB single upload limit; use /artifacts/uploads for chunked upload"})
 		return
 	}
+	if err := m.checkFreeDisk(1); err != nil {
+		writeJSON(w, http.StatusInsufficientStorage, map[string]any{"error": err.Error()})
+		return
+	}
 	// Query remaining disk quota once so streaming reads stop at remainingQuota even for chunked requests
 	// without false-rejecting valid files due to multipart framing overhead.
 	remainingQuota := int64(-1)
@@ -86,6 +90,10 @@ func (m *Manager) handleArtifactsRoot(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+
+	// Allow slow uploads up to 5m without being killed by http.Server.ReadTimeout (130s).
+	rc := http.NewResponseController(w)
+	_ = rc.SetReadDeadline(time.Now().Add(5 * time.Minute))
 
 	r.Body = http.MaxBytesReader(w, r.Body, maxSingleUploadBytes+multipartOverheadBytes)
 	mr, err := r.MultipartReader()
@@ -207,6 +215,12 @@ func (m *Manager) handleArtifactsRoot(w http.ResponseWriter, r *http.Request) {
 	tmpPath = ""
 	now := time.Now()
 	_ = os.Chtimes(finalPath, now, now)
+	if err := fsyncFile(finalPath); err != nil {
+		_ = os.Remove(finalPath)
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "failed to flush artifact"})
+		return
+	}
+	_ = syncDir(filepath.Dir(finalPath))
 
 	art := store.Artifact{
 		ID:        id,

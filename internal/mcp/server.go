@@ -11,6 +11,7 @@ import (
 	"crypto/subtle"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"strconv"
@@ -203,7 +204,7 @@ func (s *Server) handleMCP(w http.ResponseWriter, r *http.Request) {
 	}
 	p, ok := s.guard.Authenticate(r)
 	if !ok {
-		if !s.guard.AllowIPRate(ip, "mcp_auth_fail", 15, 30) {
+		if !s.guard.AllowAuthFailRate(ip, 15, 30) {
 			writeRPCErrorHTTP(w, http.StatusTooManyRequests, nil, -32002, "too many authentication failures")
 			return
 		}
@@ -244,6 +245,11 @@ func (s *Server) handleMCP(w http.ResponseWriter, r *http.Request) {
 
 	raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 2<<20))
 	if err != nil {
+		var maxErr *http.MaxBytesError
+		if errors.As(err, &maxErr) {
+			writeRPCErrorHTTP(w, http.StatusRequestEntityTooLarge, nil, -32600, "request body exceeds 2 MiB limit")
+			return
+		}
 		writeRPCErrorHTTP(w, http.StatusBadRequest, nil, -32700, "parse error: "+err.Error())
 		return
 	}
@@ -266,7 +272,8 @@ func (s *Server) handleMCP(w http.ResponseWriter, r *http.Request) {
 		writeRPCErrorHTTP(w, http.StatusBadRequest, env.ID, -32600, "jsonrpc must be 2.0")
 		return
 	}
-	if env.Method == "initialize" {
+	trimmedID := bytes.TrimSpace(env.ID)
+	if env.Method == "initialize" && len(trimmedID) > 0 && !bytes.Equal(trimmedID, []byte("null")) {
 		if !s.guard.AllowRate(p.TokenID, "mcp_init", 10, 10) {
 			writeRPCErrorHTTP(w, http.StatusTooManyRequests, env.ID, -32002, "initialize rate limit exceeded")
 			return

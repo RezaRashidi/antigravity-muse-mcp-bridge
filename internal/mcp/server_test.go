@@ -62,11 +62,15 @@ func newTestHarness(t *testing.T) *testHarness {
 	t.Cleanup(func() { _ = st.Close() })
 
 	guard := auth.NewGuard(cfg)
+	guard.SetTaskActiveChecker(func(taskID string) bool {
+		tk, gErr := st.GetTask(taskID)
+		return gErr == nil && tk.Status == store.StatusRunning
+	})
 	art, err := artifacts.NewManager(cfg, st, guard)
 	if err != nil {
 		t.Fatalf("new artifacts: %v", err)
 	}
-	bridge := agy.NewBridge(cfg, st, art)
+	bridge := agy.NewBridge(cfg, st, art, guard)
 	srv := NewServer(cfg, st, guard, art, bridge)
 
 	mux := http.NewServeMux()

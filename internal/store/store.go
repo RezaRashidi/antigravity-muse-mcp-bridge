@@ -22,14 +22,30 @@ var (
 	ErrTooManyUploads      = errorsNew("too many concurrent active upload sessions")
 )
 
-// Store wraps SQLite state (separate immediate-write and WAL read pools), cached revocations, and wake channels.
+type auditEvent struct {
+	actorRole string
+	actorID   string
+	remoteIP  string
+	action    string
+	taskID    string
+	status    string
+	detail    string
+	createdAt string
+}
+
+// Store wraps SQLite state (separate immediate-write and WAL read pools), cached revocations,
+// bounded async audit writer, and wake channels.
 type Store struct {
-	wdb       *sql.DB
-	rdb       *sql.DB
-	wakeMu    sync.Mutex
-	waiters   map[string]map[chan struct{}]struct{}
-	revokedMu sync.RWMutex
-	revoked   map[string]int64
+	wdb         *sql.DB
+	rdb         *sql.DB
+	wakeMu      sync.Mutex
+	waiters     map[string]map[chan struct{}]struct{}
+	revokedMu   sync.RWMutex
+	revoked     map[string]int64
+	auditMu     sync.RWMutex
+	auditClosed bool
+	auditCh     chan auditEvent
+	auditWG     sync.WaitGroup
 }
 
 // Open initializes the SQLite database in WAL mode with schema migrations, 0600 permissions, and read/write pools.
@@ -48,7 +64,7 @@ func Open(dbPath string) (*Store, error) {
 	}
 	baseURI := (&url.URL{Scheme: "file", Path: filepath.ToSlash(absPath)}).String()
 
-	wDSN := baseURI + "?_txlock=immediate&_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)&_pragma=foreign_keys(ON)&_pragma=synchronous(NORMAL)&_pragma=temp_store(MEMORY)&_pragma=cache_size(-8000)"
+	wDSN := baseURI + "?_txlock=immediate&_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)&_pragma=journal_size_limit(67108864)&_pragma=foreign_keys(ON)&_pragma=synchronous(NORMAL)&_pragma=temp_store(MEMORY)&_pragma=cache_size(-8000)"
 	wdb, err := sql.Open("sqlite3", wDSN)
 	if err != nil {
 		return nil, fmt.Errorf("open sqlite write pool: %w", err)
@@ -74,12 +90,36 @@ func Open(dbPath string) (*Store, error) {
 		rdb:     rdb,
 		waiters: map[string]map[chan struct{}]struct{}{},
 		revoked: map[string]int64{},
+		auditCh: make(chan auditEvent, 512),
 	}
 	if err := st.loadRevokedSessions(); err != nil {
 		_ = st.Close()
 		return nil, err
 	}
+	st.auditWG.Add(1)
+	go st.runAuditWriter()
 	return st, nil
+}
+
+func (s *Store) runAuditWriter() {
+	defer s.auditWG.Done()
+	for ev := range s.auditCh {
+		_, _ = s.wdb.Exec(`INSERT INTO audit_log (actor_role, actor_id, remote_ip, action, task_id, status, detail, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+			ev.actorRole, ev.actorID, ev.remoteIP, ev.action, ev.taskID, ev.status, ev.detail, ev.createdAt)
+	}
+}
+
+// FlushAudit drains queued asynchronous audit entries synchronously (used by tests and shutdown).
+func (s *Store) FlushAudit() {
+	s.auditMu.Lock()
+	if s.auditClosed {
+		s.auditMu.Unlock()
+		return
+	}
+	s.auditClosed = true
+	close(s.auditCh)
+	s.auditMu.Unlock()
+	s.auditWG.Wait()
 }
 
 // Ping verifies read pool responsiveness for health checks.
@@ -88,8 +128,9 @@ func (s *Store) Ping(ctx context.Context) error {
 	return s.rdb.QueryRowContext(ctx, `SELECT 1`).Scan(&one)
 }
 
-// Close closes the underlying SQLite pools.
+// Close flushes queued audit entries and closes the underlying SQLite pools.
 func (s *Store) Close() error {
+	s.FlushAudit()
 	rErr := s.rdb.Close()
 	wErr := s.wdb.Close()
 	if wErr != nil {

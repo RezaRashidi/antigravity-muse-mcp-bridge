@@ -128,6 +128,8 @@ func (s *Store) PruneOldRecords(auditRetentionDays, taskRetentionDays int) {
 
 	auditCutoff := time.Now().UTC().AddDate(0, 0, -auditRetentionDays).Format(time.RFC3339)
 	_, _ = s.wdb.Exec(`DELETE FROM audit_log WHERE created_at < ?`, auditCutoff)
+	// Hard-cap audit_log at 50,000 newest rows using the primary key index to prevent disk-fill DoS.
+	_, _ = s.wdb.Exec(`DELETE FROM audit_log WHERE id <= (SELECT id FROM audit_log ORDER BY id DESC LIMIT 1 OFFSET 50000)`)
 
 	taskCutoff := time.Now().UTC().AddDate(0, 0, -taskRetentionDays).Format(time.RFC3339)
 	_, _ = s.wdb.Exec(`DELETE FROM tasks WHERE status IN (?, ?, ?) AND updated_at < ?`,
@@ -208,10 +210,26 @@ func (s *Store) ListMessages(taskID string) ([]TaskMessage, error) {
 	return out, rows.Err()
 }
 
-// LogAudit appends an audit event.
+// LogAudit enqueues an audit event asynchronously so hot read/download paths never block on SQLite writes.
 func (s *Store) LogAudit(actorRole, actorID, remoteIP, action, taskID, status, detail string) {
-	_, _ = s.wdb.Exec(`INSERT INTO audit_log (actor_role, actor_id, remote_ip, action, task_id, status, detail, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-		actorRole, actorID, remoteIP, action, taskID, status, detail, nowRFC3339())
+	ev := auditEvent{
+		actorRole: actorRole,
+		actorID:   actorID,
+		remoteIP:  remoteIP,
+		action:    action,
+		taskID:    taskID,
+		status:    status,
+		detail:    detail,
+		createdAt: nowRFC3339(),
+	}
+	s.auditMu.RLock()
+	if !s.auditClosed {
+		select {
+		case s.auditCh <- ev:
+		default:
+		}
+	}
+	s.auditMu.RUnlock()
 }
 
 // ListAudit returns the most recent audit entries.
