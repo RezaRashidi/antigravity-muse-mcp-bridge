@@ -8,6 +8,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -67,7 +68,12 @@ func Open(dbPath string) (*Store, error) {
 	if err != nil {
 		absPath = dbPath
 	}
-	baseURI := (&url.URL{Scheme: "file", Path: filepath.ToSlash(absPath)}).String()
+	slashPath := filepath.ToSlash(absPath)
+	if !strings.HasPrefix(slashPath, "/") {
+		// Windows drive paths (C:/...) need a leading slash for RFC 8089 file:/// URIs.
+		slashPath = "/" + slashPath
+	}
+	baseURI := (&url.URL{Scheme: "file", Path: slashPath}).String()
 
 	wDSN := baseURI + "?_txlock=immediate&_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)&_pragma=journal_size_limit(67108864)&_pragma=foreign_keys(ON)&_pragma=synchronous(NORMAL)&_pragma=temp_store(MEMORY)&_pragma=cache_size(-8000)"
 	wdb, err := sql.Open("sqlite3", wDSN)
