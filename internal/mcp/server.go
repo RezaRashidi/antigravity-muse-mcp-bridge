@@ -56,17 +56,19 @@ func metaFromCtx(ctx context.Context) callMeta {
 
 // Server handles JSON-RPC 2.0 MCP requests over Streamable HTTP backed by the official MCP Go SDK.
 type Server struct {
-	cfgPtr  atomic.Pointer[config.Config]
-	store   *store.Store
-	guard   *auth.Guard
-	art     *artifacts.Manager
-	agy     *agy.Bridge
-	srvPtr  atomic.Pointer[map[string]*sdkmcp.Server]
-	handler http.Handler
-	reqSem  chan struct{}
-	bgMu    sync.RWMutex
-	closing bool
-	bgWG    sync.WaitGroup
+	cfgPtr   atomic.Pointer[config.Config]
+	store    *store.Store
+	guard    *auth.Guard
+	art      *artifacts.Manager
+	agy      *agy.Bridge
+	srvPtr   atomic.Pointer[map[string]*sdkmcp.Server]
+	handler  http.Handler
+	reqSem   chan struct{}
+	bgCtx    context.Context
+	bgCancel context.CancelFunc
+	bgMu     sync.RWMutex
+	closing  bool
+	bgWG     sync.WaitGroup
 }
 
 type rpcError struct {
@@ -123,12 +125,15 @@ func (s *Server) buildRoleServers() map[string]*sdkmcp.Server {
 
 // NewServer constructs an MCP Streamable HTTP server with immutable per-role SDK server instances.
 func NewServer(cfg *config.Config, st *store.Store, guard *auth.Guard, art *artifacts.Manager, bridge *agy.Bridge) *Server {
+	bgCtx, bgCancel := context.WithCancel(context.Background())
 	s := &Server{
-		store:  st,
-		guard:  guard,
-		art:    art,
-		agy:    bridge,
-		reqSem: make(chan struct{}, maxConcurrentMCP),
+		store:    st,
+		guard:    guard,
+		art:      art,
+		agy:      bridge,
+		reqSem:   make(chan struct{}, maxConcurrentMCP),
+		bgCtx:    bgCtx,
+		bgCancel: bgCancel,
 	}
 	s.cfgPtr.Store(cfg)
 	srvs := s.buildRoleServers()
@@ -192,25 +197,30 @@ func (s *Server) registerToolsForRole(srv *sdkmcp.Server, role string) {
 	}
 }
 
-func (s *Server) goBackground(fn func()) {
+func (s *Server) goBackground(fn func(context.Context)) {
 	s.bgMu.RLock()
 	if s.closing {
 		s.bgMu.RUnlock()
 		return
 	}
+	bgCtx := s.bgCtx
 	s.bgWG.Add(1)
 	s.bgMu.RUnlock()
 	go func() {
 		defer s.bgWG.Done()
-		fn()
+		fn(bgCtx)
 	}()
 }
 
-// Wait blocks new background spawns and waits until active detached tasks finish.
+// Wait blocks new background spawns, cancels active background context, and waits until detached tasks finish.
 func (s *Server) Wait() {
 	s.bgMu.Lock()
 	s.closing = true
+	cancel := s.bgCancel
 	s.bgMu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
 	s.bgWG.Wait()
 }
 

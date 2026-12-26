@@ -288,3 +288,61 @@ func (b *Bridge) ArchiveConversation(ctx context.Context, convID string) error {
 	})
 	return err
 }
+
+// ArchiveWhenIdle polls GetConversation until convID reaches RUN_STATE_IDLE (with no running child
+// conversations) and then archives it. If ctx is canceled or maxWait elapses while still running,
+// it exits without archiving so an active model turn or user follow-up is never canceled.
+func (b *Bridge) ArchiveWhenIdle(ctx context.Context, convID string, pollInterval, maxWait time.Duration) error {
+	if convID == "" {
+		return nil
+	}
+	if pollInterval <= 0 {
+		pollInterval = 2 * time.Second
+	}
+	if maxWait <= 0 {
+		maxWait = 45 * time.Second
+	}
+	deadline := time.NewTimer(maxWait)
+	defer deadline.Stop()
+	tick := time.NewTicker(pollInterval)
+	defer tick.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-deadline.C:
+			return nil
+		case <-tick.C:
+		}
+		ep, err := b.DiscoverLS(ctx)
+		if err != nil {
+			continue
+		}
+		gCtx, gCancel := context.WithTimeout(ctx, 5*time.Second)
+		out, gErr := b.callLS(gCtx, ep, "/product.v1.ConversationService/GetConversation", map[string]any{"conversationId": convID})
+		gCancel()
+		if gErr != nil {
+			continue
+		}
+		var resp struct {
+			Annotations struct {
+				Archived bool `json:"archived"`
+			} `json:"annotations"`
+			State struct {
+				RunState string `json:"runState"`
+			} `json:"state"`
+		}
+		if json.Unmarshal(out, &resp) != nil {
+			continue
+		}
+		if resp.Annotations.Archived {
+			return nil
+		}
+		if resp.State.RunState == "RUN_STATE_IDLE" && !b.hasRunningChildConversation(ctx, ep, convID) {
+			aCtx, aCancel := context.WithTimeout(ctx, 5*time.Second)
+			err := b.ArchiveConversation(aCtx, convID)
+			aCancel()
+			return err
+		}
+	}
+}

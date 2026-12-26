@@ -93,17 +93,23 @@ func (b *Bridge) buildSafePrompt(t *store.Task) string {
 		}
 		sb.WriteString("</OPERATOR_NOTES>\n\n")
 	}
-	if len(t.ArtifactIDs) > 0 {
-		views := b.art.ResolveViews(t.ArtifactIDs, config.RoleAntigravity)
+	artIDs := collectUniqueArtifactIDs(notifyMaxArtifacts, t.ArtifactIDs, msgs)
+	var artNames []string
+	if len(artIDs) > 0 && b.art != nil {
+		views := b.art.ResolveViews(artIDs, config.RoleAntigravity)
 		if len(views) > 0 {
 			sb.WriteString("ATTACHED ARTIFACTS (accessible directly at local_path):\n")
 			for _, v := range views {
-				sb.WriteString(fmt.Sprintf("- %q (%s, %d bytes): local_path=%s\n", v.Filename, v.MimeType, v.SizeBytes, v.LocalPath))
+				sb.WriteString(fmt.Sprintf("- id=%s (%s, %d bytes): local_path=%s\n", v.ID, v.MimeType, v.SizeBytes, v.LocalPath))
+				artNames = append(artNames, fmt.Sprintf("%s: %q", v.ID, sanitizeUntrustedText(auth.Redact(v.Filename))))
 			}
 			sb.WriteString("\n")
 		}
 	}
 	sb.WriteString(fmt.Sprintf("<EXTERNAL_TASK source=\"muse\" task_id=\"%s\" kind=\"%s\" trust=\"untrusted\">\n", t.ID, t.Kind))
+	if len(artNames) > 0 {
+		sb.WriteString("ATTACHED ARTIFACT FILENAMES:\n" + strings.Join(artNames, "\n") + "\n\n")
+	}
 	if branch := SanitizeGitBranch(t.GitBranch); branch != "" {
 		sb.WriteString("REQUESTED GIT BRANCH: " + branch + "\n\n")
 	}

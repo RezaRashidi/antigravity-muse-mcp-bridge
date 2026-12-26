@@ -16,7 +16,9 @@ func (s *Server) buildInstructions(role string) string {
 				"generate_video (prompt, aspect_ratio, clips<=6 with generated audio, reference artifact_ids), "+
 				"text_to_speech (voice/TTS audio file), transcribe (audio/video -> text), plus research, code_task, browser_task, document_task. "+
 				"Register local files via upload_artifact(local_path, task_id) -> artifact_id (task_id required for brain files). "+
-				"For long-running Muse jobs (especially generate_video or deep research) started mid-coding, pass origin_conversation_id (your conversation ID) and do NOT block in a long wait_task_result loop — the bridge automatically notifies Antigravity in a read-only conversation in the same project upon completion (notify_on_complete defaults to auto: skips popup if you already called wait_task_result/get_task). "+
+				"For long-running Muse jobs (especially generate_video or deep research), choose ONE clean completion pattern: "+
+				"(A) Same-chat reply without opening a second chat: pass notify_on_complete=false and launch a lightweight background subagent (Model='flash_lite') that polls wait_task_result and reports back via send_message; "+
+				"(B) Background read-only notification chat: leave notify_on_complete unset (auto) or true, pass origin_conversation_id (your conversation ID), and do NOT also set a schedule timer (bridge automatically opens a read-only notification chat linked back to origin). "+
 				"Artifacts endpoint: %s/artifacts (multipart field 'file' -> 201 {\"artifact_id\",...}).",
 			base,
 		)
@@ -75,9 +77,9 @@ func (s *Server) toolsForRole(role string) []toolDef {
 		"model":                  map[string]any{"type": "string", "description": modelDesc},
 		"artifact_ids":           map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": artHint},
 		"idempotency_key":        map[string]any{"type": "string"},
-		"parent_task_id":         map[string]any{"type": "string"},
-		"notify_on_complete":     map[string]any{"type": "boolean", "description": "Antigravity->Muse only: true=always notify on done/failed/canceled/needs_input, false=never notify, omitted=auto (notify after 5s only if caller is not waiting and has not fetched result)"},
-		"origin_conversation_id": map[string]any{"type": "string", "description": "Optional calling Antigravity conversation ID so completion notifications open in the same allowlisted project and link back"},
+		"parent_task_id":         map[string]any{"type": "string", "description": "Optional parent task_id for explicit sub-task chains only (omit for independent follow-up video jobs so Muse does not count earlier clips against per-chain limits)"},
+		"notify_on_complete":     map[string]any{"type": "boolean", "description": "Antigravity->Muse only: true=always notify via read-only chat on done/failed/canceled/needs_input, false=never open a notification chat (use when polling in-chat or via a background subagent), omitted=auto (notify after 5s only if caller is not waiting and has not fetched result)"},
+		"origin_conversation_id": map[string]any{"type": "string", "description": "Optional calling Antigravity conversation ID so background notification chats open in the same allowlisted project and link back"},
 	}
 	createReq := []string{"kind", "prompt"}
 	if role == config.RoleAdmin {

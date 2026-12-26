@@ -342,16 +342,8 @@ func (s *Server) toolDeliverResult(ctx context.Context, req *sdkmcp.CallToolRequ
 	}
 	if changed && t.ToRole == config.RoleAntigravity && t.AgyConversationID != "" && s.cfgNow().AutoArchiveDone && s.agy != nil {
 		cid := t.AgyConversationID
-		s.goBackground(func() {
-			aCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-			defer cancel()
-			timer := time.NewTimer(2 * time.Second)
-			defer timer.Stop()
-			select {
-			case <-timer.C:
-				_ = s.agy.ArchiveConversation(aCtx, cid)
-			case <-aCtx.Done():
-			}
+		s.goBackground(func(bgCtx context.Context) {
+			_ = s.agy.ArchiveWhenIdle(bgCtx, cid, 2*time.Second, 45*time.Second)
 		})
 	}
 	if changed {
