@@ -17,11 +17,11 @@ import (
 )
 
 var (
-	ErrNotFound            = errorsNew("not found")
-	ErrLoopLimitExceeded   = errorsNew("loop_limit_exceeded")
-	ErrHumanApprovalLocked = errorsNew("requires_human_approval: only admin can approve or deny")
-	ErrInvalidTransition   = errorsNew("invalid task status transition")
-	ErrQuotaExceeded       = errorsNew("artifact disk quota exceeded")
+	ErrNotFound             = errorsNew("not found")
+	ErrLoopLimitExceeded    = errorsNew("loop_limit_exceeded")
+	ErrHumanApprovalLocked  = errorsNew("requires_human_approval: only admin can approve or deny")
+	ErrInvalidTransition    = errorsNew("invalid task status transition")
+	ErrQuotaExceeded        = errorsNew("artifact disk quota exceeded")
 	ErrTooManyUploads       = errorsNew("too many concurrent active upload sessions")
 	ErrIdempotencyConflict  = errorsNew("idempotency_key reused with different task payload")
 	ErrQueueFull            = errorsNew("task queue depth limit exceeded")
