@@ -892,7 +892,7 @@ func TestRound2SecurityAndReliabilityFixes(t *testing.T) {
 		t.Fatal(err)
 	}
 	_, _ = h.store.ClaimNextQueuedTask(config.RoleAntigravity, "agy-bridge", 180)
-	_, resNoArt := h.callMCP(t, h.agyTok, "", "", map[string]any{
+	_, resNoArt := h.callMCP(t, h.agyToken, "", "", map[string]any{
 		"jsonrpc": "2.0", "id": 230, "method": "tools/call",
 		"params": map[string]any{"name": "deliver_result", "arguments": map[string]any{
 			"task_id": mediaTask.ID, "status": "done", "summary": "forgot artifact",
@@ -901,7 +901,7 @@ func TestRound2SecurityAndReliabilityFixes(t *testing.T) {
 	if _, isErr := decodeToolResult(t, resNoArt); !isErr {
 		t.Fatal("media_task done without artifact_ids must be rejected unless no_artifact=true")
 	}
-	_, resExplicit := h.callMCP(t, h.agyTok, "", "", map[string]any{
+	_, resExplicit := h.callMCP(t, h.agyToken, "", "", map[string]any{
 		"jsonrpc": "2.0", "id": 231, "method": "tools/call",
 		"params": map[string]any{"name": "deliver_result", "arguments": map[string]any{
 			"task_id": mediaTask.ID, "status": "done", "summary": "intentionally text-only", "no_artifact": true,
@@ -913,7 +913,7 @@ func TestRound2SecurityAndReliabilityFixes(t *testing.T) {
 
 	// 11. /metrics is strictly admin-only (403 for muse, 200 for admin) and list_topics works for muse.
 	reqM, _ := http.NewRequest(http.MethodGet, h.ts.URL+"/metrics", nil)
-	reqM.Header.Set("Authorization", "Bearer "+h.museTok)
+	reqM.Header.Set("Authorization", "Bearer "+h.museToken)
 	respM, err := http.DefaultClient.Do(reqM)
 	if err != nil {
 		t.Fatal(err)
@@ -923,7 +923,7 @@ func TestRound2SecurityAndReliabilityFixes(t *testing.T) {
 		t.Fatalf("expected 403 on /metrics for muse role, got %d", respM.StatusCode)
 	}
 	reqAdm, _ := http.NewRequest(http.MethodGet, h.ts.URL+"/metrics", nil)
-	reqAdm.Header.Set("Authorization", "Bearer "+h.adminTok)
+	reqAdm.Header.Set("Authorization", "Bearer "+h.admToken)
 	respAdm, err := http.DefaultClient.Do(reqAdm)
 	if err != nil {
 		t.Fatal(err)
@@ -932,7 +932,7 @@ func TestRound2SecurityAndReliabilityFixes(t *testing.T) {
 	if respAdm.StatusCode != http.StatusOK {
 		t.Fatalf("expected 200 on /metrics for admin role, got %d", respAdm.StatusCode)
 	}
-	_, resTopics := h.callMCP(t, h.museTok, "", "", map[string]any{
+	_, resTopics := h.callMCP(t, h.museToken, "", "", map[string]any{
 		"jsonrpc": "2.0", "id": 232, "method": "tools/call",
 		"params": map[string]any{"name": "list_topics", "arguments": map[string]any{"limit": 10}},
 	})

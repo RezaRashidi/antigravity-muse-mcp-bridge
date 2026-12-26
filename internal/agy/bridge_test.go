@@ -400,10 +400,10 @@ func TestAuditFixesBridgeAndWatchdog(t *testing.T) {
 	}
 	if claimed != nil {
 		// Backdate started_at indirectly via taskTimedOut check with future "now".
-		if !bridge.taskTimedOut(claimed, time.Now().Add(31*time.Minute)) {
+		if timedOut, hard := bridge.taskTimedOut(claimed, time.Now().Add(31*time.Minute)); !timedOut || !hard {
 			t.Fatal("taskTimedOut should enforce MaxTaskTotalMin hard cap")
 		}
-		if bridge.taskTimedOut(claimed, time.Now().Add(5*time.Minute)) {
+		if timedOut, _ := bridge.taskTimedOut(claimed, time.Now().Add(5*time.Minute)); timedOut {
 			t.Fatal("taskTimedOut should not trigger before TaskTimeoutMin")
 		}
 	}
