@@ -115,6 +115,9 @@ func (b *Bridge) drainQueuedAsync(ctx context.Context) {
 		if err != nil || t == nil {
 			return
 		}
+		if b.guard != nil {
+			b.guard.InvalidateTaskCache(t.ID)
+		}
 		b.dispatchWG.Add(1)
 		go func(task *store.Task) {
 			defer b.dispatchWG.Done()
@@ -149,6 +152,9 @@ func (b *Bridge) drainQueued(ctx context.Context) {
 		if err != nil || t == nil {
 			return
 		}
+		if b.guard != nil {
+			b.guard.InvalidateTaskCache(t.ID)
+		}
 		b.finishDispatch(ctx, t)
 	}
 }
@@ -164,11 +170,11 @@ func (b *Bridge) finishDispatch(ctx context.Context, t *store.Task) {
 	if perm {
 		publicErr = "Antigravity dispatch rejected: project or model policy violation"
 	}
-	requeued, rErr := b.store.RecordDispatchFailure(t.ID, maxDispatchRetries, b.retryBaseDelay, perm, publicErr)
+	_, rErr := b.store.RecordDispatchFailure(t.ID, t.RunGen, maxDispatchRetries, b.retryBaseDelay, perm, publicErr)
 	if rErr != nil {
 		log.Printf("[agy-bridge] record dispatch failure %s: %v", t.ID, rErr)
 	}
-	if !requeued && b.guard != nil {
+	if b.guard != nil {
 		b.guard.InvalidateTaskCache(t.ID)
 	}
 }
@@ -236,7 +242,7 @@ func (b *Bridge) dispatchTask(ctx context.Context, t *store.Task) error {
 	if err := json.Unmarshal(out, &resp); err != nil || !isSafeConvID(resp.Conversation.ID) {
 		return fmt.Errorf("unexpected CreateConversation response")
 	}
-	updated, err := b.store.SetAgyConversationIfRunning(t.ID, resp.Conversation.ID)
+	updated, err := b.store.SetAgyConversationIfRunning(t.ID, t.RunGen, resp.Conversation.ID)
 	if err != nil || !updated {
 		cCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		if cErr := b.CancelConversation(cCtx, resp.Conversation.ID); cErr != nil {

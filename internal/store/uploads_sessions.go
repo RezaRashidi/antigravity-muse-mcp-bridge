@@ -11,7 +11,7 @@ import (
 )
 
 // CreateUploadAtomic enforces active-upload and disk-quota limits atomically before inserting a session.
-func (s *Store) CreateUploadAtomic(u UploadSession, maxActive int, maxDiskBytes int64) error {
+func (s *Store) CreateUploadAtomic(u UploadSession, maxActive int, maxDiskBytes int64, extraInFlightBytes int64) error {
 	now := nowRFC3339()
 	if u.CreatedAt == "" {
 		u.CreatedAt = now
@@ -36,6 +36,9 @@ func (s *Store) CreateUploadAtomic(u UploadSession, maxActive int, maxDiskBytes 
 		var used int64
 		if err := tx.QueryRow(`SELECT COALESCE((SELECT SUM(size_bytes) FROM artifacts), 0) + COALESCE((SELECT SUM(total_size) FROM uploads), 0)`).Scan(&used); err != nil {
 			return err
+		}
+		if extraInFlightBytes > 0 {
+			used += extraInFlightBytes
 		}
 		if used+u.TotalSize > maxDiskBytes {
 			return fmt.Errorf("%w (%d/%d bytes)", ErrQuotaExceeded, used, maxDiskBytes)

@@ -17,10 +17,17 @@ func (s *Store) SetAgyConversation(taskID, convID string) error {
 	return err
 }
 
-// SetAgyConversationIfRunning records convID only if the task is still running (preventing cancel races).
-func (s *Store) SetAgyConversationIfRunning(taskID, convID string) (bool, error) {
-	res, err := s.wdb.Exec(`UPDATE tasks SET agy_conversation_id=?, updated_at=? WHERE id=? AND status=?`,
-		convID, nowRFC3339(), taskID, StatusRunning)
+// SetAgyConversationIfRunning records convID only if the task is still running in the expected generation.
+func (s *Store) SetAgyConversationIfRunning(taskID string, runGen int, convID string) (bool, error) {
+	var res sql.Result
+	var err error
+	if runGen > 0 {
+		res, err = s.wdb.Exec(`UPDATE tasks SET agy_conversation_id=?, updated_at=? WHERE id=? AND status=? AND run_gen=?`,
+			convID, nowRFC3339(), taskID, StatusRunning, runGen)
+	} else {
+		res, err = s.wdb.Exec(`UPDATE tasks SET agy_conversation_id=?, updated_at=? WHERE id=? AND status=?`,
+			convID, nowRFC3339(), taskID, StatusRunning)
+	}
 	if err != nil {
 		return false, err
 	}
@@ -144,9 +151,9 @@ func (s *Store) ApproveHumanTask(taskID string, approved bool, note string) (*Ta
 	return s.GetTask(taskID)
 }
 
-// DeliverResultIfRunning atomically finalizes a task ONLY if it is still in StatusRunning,
-// so background watchdogs can never overwrite needs_input (or bypass requires_human_approval) or queued states.
-func (s *Store) DeliverResultIfRunning(taskID, status, summary string) (bool, error) {
+// DeliverResultIfRunning atomically finalizes a task ONLY if it is still in StatusRunning and matches runGen,
+// so background watchdogs can never overwrite needs_input, queued, or a newer re-claimed execution.
+func (s *Store) DeliverResultIfRunning(taskID string, runGen int, status, summary string) (bool, error) {
 	if status != StatusDone && status != StatusFailed {
 		return false, fmt.Errorf("%w: status must be done or failed", ErrInvalidTransition)
 	}
@@ -154,8 +161,15 @@ func (s *Store) DeliverResultIfRunning(taskID, status, summary string) (bool, er
 	if status == StatusFailed {
 		errMsg = summary
 	}
-	res, err := s.wdb.Exec(`UPDATE tasks SET status=?, summary=?, error_msg=?, lease_expires_at=0, updated_at=? WHERE id=? AND status=?`,
-		status, summary, errMsg, nowRFC3339(), taskID, StatusRunning)
+	var res sql.Result
+	var err error
+	if runGen > 0 {
+		res, err = s.wdb.Exec(`UPDATE tasks SET status=?, summary=?, error_msg=?, lease_expires_at=0, updated_at=? WHERE id=? AND status=? AND run_gen=?`,
+			status, summary, errMsg, nowRFC3339(), taskID, StatusRunning, runGen)
+	} else {
+		res, err = s.wdb.Exec(`UPDATE tasks SET status=?, summary=?, error_msg=?, lease_expires_at=0, updated_at=? WHERE id=? AND status=?`,
+			status, summary, errMsg, nowRFC3339(), taskID, StatusRunning)
+	}
 	if err != nil {
 		return false, err
 	}
@@ -269,7 +283,8 @@ func (s *Store) CancelTaskWithChanged(taskID, reason string) (*Task, bool, error
 }
 
 // RecordDispatchFailure persists retry backoff in SQLite so retries survive restarts without blocking healthy tasks.
-func (s *Store) RecordDispatchFailure(taskID string, maxAttempts int, baseDelay time.Duration, permanent bool, publicErr string) (bool, error) {
+// Guarded by runGen so a slow dispatch failure from an earlier generation never kills or requeues a newer run.
+func (s *Store) RecordDispatchFailure(taskID string, runGen, maxAttempts int, baseDelay time.Duration, permanent bool, publicErr string) (bool, error) {
 	if maxAttempts <= 0 {
 		maxAttempts = 3
 	}
@@ -282,20 +297,20 @@ func (s *Store) RecordDispatchFailure(taskID string, maxAttempts int, baseDelay 
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	var attempts int
+	var attempts, curGen int
 	var status string
-	if err := tx.QueryRow(`SELECT dispatch_attempts, status FROM tasks WHERE id=?`, taskID).Scan(&attempts, &status); err != nil {
+	if err := tx.QueryRow(`SELECT dispatch_attempts, run_gen, status FROM tasks WHERE id=?`, taskID).Scan(&attempts, &curGen, &status); err != nil {
 		return false, err
 	}
-	if status != StatusRunning {
+	if status != StatusRunning || (runGen > 0 && curGen != runGen) {
 		return false, nil
 	}
 	attempts++
 	now := nowRFC3339()
 	if !permanent && attempts < maxAttempts {
 		nextAt := time.Now().Add(time.Duration(attempts) * baseDelay).UnixMilli()
-		if _, err := tx.Exec(`UPDATE tasks SET status=?, claimed_by='', lease_expires_at=0, dispatch_attempts=?, next_dispatch_at=?, updated_at=? WHERE id=? AND status=?`,
-			StatusQueued, attempts, nextAt, now, taskID, StatusRunning); err != nil {
+		if _, err := tx.Exec(`UPDATE tasks SET status=?, claimed_by='', lease_expires_at=0, dispatch_attempts=?, next_dispatch_at=?, updated_at=? WHERE id=? AND status=? AND run_gen=?`,
+			StatusQueued, attempts, nextAt, now, taskID, StatusRunning, curGen); err != nil {
 			return false, err
 		}
 		if err := tx.Commit(); err != nil {
@@ -303,8 +318,8 @@ func (s *Store) RecordDispatchFailure(taskID string, maxAttempts int, baseDelay 
 		}
 		return true, nil
 	}
-	if _, err := tx.Exec(`UPDATE tasks SET status=?, summary=?, error_msg=?, dispatch_attempts=?, next_dispatch_at=0, lease_expires_at=0, updated_at=? WHERE id=? AND status=?`,
-		StatusFailed, publicErr, publicErr, attempts, now, taskID, StatusRunning); err != nil {
+	if _, err := tx.Exec(`UPDATE tasks SET status=?, summary=?, error_msg=?, dispatch_attempts=?, next_dispatch_at=0, lease_expires_at=0, updated_at=? WHERE id=? AND status=? AND run_gen=?`,
+		StatusFailed, publicErr, publicErr, attempts, now, taskID, StatusRunning, curGen); err != nil {
 		return false, err
 	}
 	if err := tx.Commit(); err != nil {

@@ -62,12 +62,38 @@ func TestClaimExcludingAndAsyncAuditFlush(t *testing.T) {
 		t.Fatalf("unexpected GetTaskStatusesByIDs result: %+v err=%v", stMap, err)
 	}
 
+	// Stale run_gen must be rejected by SetAgyConversationIfRunning, DeliverResultIfRunning, and RecordDispatchFailure.
+	if ok, err := st.SetAgyConversationIfRunning(t2.ID, reclaimed.RunGen-1, "conv-old-gen"); err != nil || ok {
+		t.Fatalf("stale run_gen must not set conversation, got ok=%v err=%v", ok, err)
+	}
+	if ok, err := st.DeliverResultIfRunning(t2.ID, reclaimed.RunGen-1, StatusDone, "stale"); err != nil || ok {
+		t.Fatalf("stale run_gen must not deliver result, got ok=%v err=%v", ok, err)
+	}
+	if req, err := st.RecordDispatchFailure(t2.ID, reclaimed.RunGen-1, 3, 1, false, "stale"); err != nil || req {
+		t.Fatalf("stale run_gen must not record dispatch failure, got req=%v err=%v", req, err)
+	}
+
 	// DeliverResultIfRunning must NEVER overwrite needs_input (protects requires_human_approval from watchdog races).
 	if _, err := st.RequestInput(t2.ID, config.RoleAntigravity, "approve deploy?", true); err != nil {
 		t.Fatal(err)
 	}
-	if delivered, err := st.DeliverResultIfRunning(t2.ID, StatusDone, "spoof"); err != nil || delivered {
+	if delivered, err := st.DeliverResultIfRunning(t2.ID, reclaimed.RunGen, StatusDone, "spoof"); err != nil || delivered {
 		t.Fatalf("DeliverResultIfRunning must not overwrite needs_input, got delivered=%v err=%v", delivered, err)
+	}
+
+	// DeleteArtifactsByIDs must also clean up task_artifacts index rows.
+	if err := st.SaveArtifact(Artifact{ID: "art_cleanup1", OwnerRole: config.RoleMuse, TaskID: t1.ID, Filename: "a.txt", MimeType: "text/plain", SizeBytes: 1, SHA256: "0", DiskPath: "/tmp/a.txt"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.wdb.Exec(`INSERT OR IGNORE INTO task_artifacts (artifact_id, task_id) VALUES (?, ?)`, "art_cleanup1", t1.ID); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.DeleteArtifactsByIDs([]string{"art_cleanup1"}); err != nil {
+		t.Fatal(err)
+	}
+	var left int
+	if err := st.rdb.QueryRow(`SELECT COUNT(*) FROM task_artifacts WHERE artifact_id=?`, "art_cleanup1").Scan(&left); err != nil || left != 0 {
+		t.Fatalf("expected 0 orphan task_artifacts rows, got %d err=%v", left, err)
 	}
 
 	// Canonical idempotency hash ignores JSON key order / whitespace differences yet rejects changed model.

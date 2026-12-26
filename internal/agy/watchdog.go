@@ -163,7 +163,7 @@ func (b *Bridge) watchRunning(ctx context.Context) {
 				}
 				cancel()
 			}
-			delivered, _ := b.store.DeliverResultIfRunning(t.ID, store.StatusFailed, "task timed out in Antigravity")
+			delivered, _ := b.store.DeliverResultIfRunning(t.ID, t.RunGen, store.StatusFailed, "task timed out in Antigravity")
 			if delivered && b.guard != nil {
 				b.guard.InvalidateTaskCache(t.ID)
 			}
@@ -231,7 +231,7 @@ func (b *Bridge) watchRunning(ctx context.Context) {
 		if fallback == "" {
 			fallback = "Antigravity conversation finished without explicit deliver_result."
 		}
-		delivered, _ := b.store.DeliverResultIfRunning(t.ID, store.StatusDone, fallback)
+		delivered, _ := b.store.DeliverResultIfRunning(t.ID, t.RunGen, store.StatusDone, fallback)
 		if delivered {
 			if b.guard != nil {
 				b.guard.InvalidateTaskCache(t.ID)

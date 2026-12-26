@@ -52,9 +52,9 @@ func (m *Manager) handleArtifactsRoot(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusTooManyRequests, map[string]any{"error": "too many authentication failures"})
 		return
 	}
-	p, ok := m.guard.Authenticate(r)
+	p, ok, staleValidSig := m.guard.AuthenticateDetailed(r)
 	if !ok {
-		if !m.guard.AllowAuthFailRate(ip, 15, 30) {
+		if !staleValidSig && !m.guard.AllowAuthFailRate(ip, 15, 30) {
 			writeJSON(w, http.StatusTooManyRequests, map[string]any{"error": "too many authentication failures"})
 			return
 		}
@@ -331,10 +331,10 @@ func (m *Manager) handleArtifactDownload(w http.ResponseWriter, r *http.Request)
 			writeJSON(w, http.StatusTooManyRequests, map[string]any{"error": "too many authentication failures"})
 			return
 		}
-		var authOK bool
-		principal, authOK = m.guard.Authenticate(r)
+		var authOK, staleValidSig bool
+		principal, authOK, staleValidSig = m.guard.AuthenticateDetailed(r)
 		if !authOK {
-			if !m.guard.AllowAuthFailRate(ip, 15, 30) {
+			if !staleValidSig && !m.guard.AllowAuthFailRate(ip, 15, 30) {
 				writeJSON(w, http.StatusTooManyRequests, map[string]any{"error": "too many authentication failures"})
 				return
 			}

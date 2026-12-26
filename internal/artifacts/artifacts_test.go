@@ -162,6 +162,25 @@ func TestMIMEHardeningReaperConfinementAndScopedUploadSession(t *testing.T) {
 		t.Fatal("expired signed URLs without Authorization must not lock out IP")
 	}
 
+	// 9b. Valid-HMAC stale/superseded amt.* token retries on /artifacts MUST return 401 without locking out loopback IP.
+	guard.SetTaskRunGenChecker(func(taskID string) (int, bool) { return 2, true })
+	staleTok := guard.MintTaskTokenWithGen("tsk_stale999", 1, time.Minute)
+	for i := 0; i < 20; i++ {
+		rStale, _ := http.NewRequest(http.MethodPost, ts.URL+"/artifacts", nil)
+		rStale.Header.Set("Authorization", "Bearer "+staleTok)
+		resStale, err := http.DefaultClient.Do(rStale)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resStale.Body.Close()
+		if resStale.StatusCode != http.StatusUnauthorized {
+			t.Fatalf("stale amt.* token on /artifacts should return 401 without IP lockout, got %d on iter %d", resStale.StatusCode, i)
+		}
+	}
+	if guard.IsAuthBlocked("127.0.0.1") {
+		t.Fatal("stale valid-HMAC amt.* token on /artifacts must not lock out IP")
+	}
+
 	// 10. Auth-fail lockout on /artifacts rejects even valid token after repeated invalid Bearer guesses.
 	for i := 0; i < 17; i++ {
 		rBad, _ := http.NewRequest(http.MethodPost, ts.URL+"/artifacts", nil)

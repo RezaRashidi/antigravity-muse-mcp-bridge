@@ -38,9 +38,9 @@ func (m *Manager) handleUploadInit(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusTooManyRequests, map[string]any{"error": "too many authentication failures"})
 		return
 	}
-	p, ok := m.guard.Authenticate(r)
+	p, ok, staleValidSig := m.guard.AuthenticateDetailed(r)
 	if !ok {
-		if !m.guard.AllowAuthFailRate(ip, 15, 30) {
+		if !staleValidSig && !m.guard.AllowAuthFailRate(ip, 15, 30) {
 			writeJSON(w, http.StatusTooManyRequests, map[string]any{"error": "too many authentication failures"})
 			return
 		}
@@ -104,7 +104,7 @@ func (m *Manager) handleUploadInit(w http.ResponseWriter, r *http.Request) {
 	diskErr := m.checkFreeDiskLocked(in.TotalSize)
 	var createErr error
 	if diskErr == nil {
-		createErr = m.store.CreateUploadAtomic(u, maxActiveUploadsRole, cfg.MaxArtifactDiskBytes)
+		createErr = m.store.CreateUploadAtomic(u, maxActiveUploadsRole, cfg.MaxArtifactDiskBytes, m.inFlightBytes.Load())
 	}
 	m.diskMu.Unlock()
 	if diskErr != nil {
@@ -150,9 +150,9 @@ func (m *Manager) handleUploadByID(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusTooManyRequests, map[string]any{"error": "too many authentication failures"})
 		return
 	}
-	p, ok := m.guard.Authenticate(r)
+	p, ok, staleValidSig := m.guard.AuthenticateDetailed(r)
 	if !ok {
-		if !m.guard.AllowAuthFailRate(ip, 15, 30) {
+		if !staleValidSig && !m.guard.AllowAuthFailRate(ip, 15, 30) {
 			writeJSON(w, http.StatusTooManyRequests, map[string]any{"error": "too many authentication failures"})
 			return
 		}

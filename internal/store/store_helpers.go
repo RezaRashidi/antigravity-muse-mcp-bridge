@@ -336,13 +336,12 @@ func (s *Store) CheckArtifactsAccess(arts map[string]*Artifact, ids []string, ro
 	return nil
 }
 
-// DeleteArtifact removes an artifact record by ID.
+// DeleteArtifact removes an artifact record and its task_artifacts index rows by ID.
 func (s *Store) DeleteArtifact(id string) error {
-	_, err := s.wdb.Exec(`DELETE FROM artifacts WHERE id=?`, id)
-	return err
+	return s.DeleteArtifactsByIDs([]string{id})
 }
 
-// DeleteArtifactsByIDs removes multiple artifact records in one transaction.
+// DeleteArtifactsByIDs removes multiple artifact records and their task_artifacts index rows in one transaction.
 func (s *Store) DeleteArtifactsByIDs(ids []string) error {
 	if len(ids) == 0 {
 		return nil
@@ -352,13 +351,21 @@ func (s *Store) DeleteArtifactsByIDs(ids []string) error {
 		return err
 	}
 	defer func() { _ = tx.Rollback() }()
-	stmt, err := tx.Prepare(`DELETE FROM artifacts WHERE id=?`)
+	stmtArt, err := tx.Prepare(`DELETE FROM artifacts WHERE id=?`)
 	if err != nil {
 		return err
 	}
-	defer stmt.Close()
+	defer stmtArt.Close()
+	stmtIdx, err := tx.Prepare(`DELETE FROM task_artifacts WHERE artifact_id=?`)
+	if err != nil {
+		return err
+	}
+	defer stmtIdx.Close()
 	for _, id := range ids {
-		if _, err := stmt.Exec(id); err != nil {
+		if _, err := stmtArt.Exec(id); err != nil {
+			return err
+		}
+		if _, err := stmtIdx.Exec(id); err != nil {
 			return err
 		}
 	}

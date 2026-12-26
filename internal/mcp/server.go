@@ -334,9 +334,13 @@ func (s *Server) handleMCP(w http.ResponseWriter, r *http.Request) {
 		writeRPCErrorHTTP(w, http.StatusBadRequest, env.ID, -32600, "jsonrpc must be 2.0")
 		return
 	}
-	// Release reqSem before entering 25s long-polls so concurrent waits can never deadlock deliver_result/cancel_task.
-	if env.Method == "tools/call" && (env.Params.Name == "wait_for_task" || env.Params.Name == "wait_task_result") {
-		releaseSem()
+	// Release reqSem before long-polls or slow I/O tools (which enforce their own semaphores/rate limits)
+	// so concurrent waits or image generations can never deadlock deliver_result/cancel_task.
+	if env.Method == "tools/call" {
+		switch env.Params.Name {
+		case "wait_for_task", "wait_task_result", "agy_generate_image", "upload_artifact":
+			releaseSem()
+		}
 	}
 	pendingSID := ""
 	trimmedID := bytes.TrimSpace(env.ID)
@@ -349,8 +353,9 @@ func (s *Server) handleMCP(w http.ResponseWriter, r *http.Request) {
 	}
 
 	r2 := r.Clone(context.WithValue(context.WithValue(r.Context(), ctxKeyPrincipal, p), ctxKeyClientIP, ip))
-	r2.Body = io.NopCloser(bytes.NewReader(raw))
+	r2.Body = &releaseOnEOFBody{r: bytes.NewReader(raw)}
 	r2.ContentLength = int64(len(raw))
+	raw = nil
 	if r2.Header.Get("Content-Type") == "" {
 		r2.Header.Set("Content-Type", "application/json")
 	}
@@ -434,4 +439,24 @@ func toolErr(msg string) (*sdkmcp.CallToolResult, error) {
 
 func checkScopedTask(p auth.Principal, taskID string) bool {
 	return p.ScopedTaskID == "" || p.ScopedTaskID == taskID
+}
+
+type releaseOnEOFBody struct {
+	r *bytes.Reader
+}
+
+func (b *releaseOnEOFBody) Read(p []byte) (int, error) {
+	if b.r == nil {
+		return 0, io.EOF
+	}
+	n, err := b.r.Read(p)
+	if err == io.EOF {
+		b.r = nil
+	}
+	return n, err
+}
+
+func (b *releaseOnEOFBody) Close() error {
+	b.r = nil
+	return nil
 }
