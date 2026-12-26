@@ -117,7 +117,7 @@ func (m *Manager) saveConfinedFile(ownerRole, taskID, localPath, filename, mimeT
 	if err != nil {
 		return nil, fmt.Errorf("local_path is invalid or inaccessible")
 	}
-	if !st.Mode().IsRegular() || !os.SameFile(linfo, st) || isHardlinked(st) {
+	if !st.Mode().IsRegular() || !os.SameFile(linfo, st) || isHardlinked(src, st) {
 		return nil, fmt.Errorf("local_path must be an unchanged single-link regular file")
 	}
 	if st.Size() <= 0 || st.Size() > cfg.MaxArtifactBytes {

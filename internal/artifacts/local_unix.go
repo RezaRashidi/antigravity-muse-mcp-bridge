@@ -7,7 +7,7 @@ import (
 	"syscall"
 )
 
-func isHardlinked(info os.FileInfo) bool {
+func isHardlinked(_ *os.File, info os.FileInfo) bool {
 	if st, ok := info.Sys().(*syscall.Stat_t); ok && st != nil {
 		return st.Nlink > 1
 	}

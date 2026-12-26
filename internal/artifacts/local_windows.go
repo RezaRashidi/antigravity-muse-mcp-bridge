@@ -2,8 +2,15 @@
 
 package artifacts
 
-import "os"
+import (
+	"os"
+	"syscall"
+)
 
-func isHardlinked(_ os.FileInfo) bool {
-	return false
+func isHardlinked(f *os.File, _ os.FileInfo) bool {
+	var info syscall.ByHandleFileInformation
+	if err := syscall.GetFileInformationByHandle(syscall.Handle(f.Fd()), &info); err != nil {
+		return true
+	}
+	return info.NumberOfLinks > 1
 }
