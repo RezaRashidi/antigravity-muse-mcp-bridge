@@ -32,8 +32,8 @@ var allowedProtocolVersions = []string{
 }
 
 const (
-	sessionTTL        = 24 * time.Hour
-	maxConcurrentMCP  = 32 // Bounds peak buffered RAM (32 * 2 MiB <= 64 MiB)
+	sessionTTL       = 24 * time.Hour
+	maxConcurrentMCP = 32 // Bounds peak buffered RAM (32 * 2 MiB <= 64 MiB)
 )
 
 type ctxKey int

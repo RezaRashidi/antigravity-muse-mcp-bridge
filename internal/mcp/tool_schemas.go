@@ -121,8 +121,8 @@ func (s *Server) toolsForRole(role string) []toolDef {
 			InputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
-					"direction": map[string]any{"type": "string", "enum": []string{"inbox", "outbox", "all"}},
-					"status":    map[string]any{"type": "string", "enum": []string{"queued", "running", "needs_input", "done", "failed", "canceled"}},
+					"direction":      map[string]any{"type": "string", "enum": []string{"inbox", "outbox", "all"}},
+					"status":         map[string]any{"type": "string", "enum": []string{"queued", "running", "needs_input", "done", "failed", "canceled"}},
 					"kind":           map[string]any{"type": "string"},
 					"limit":          map[string]any{"type": "integer"},
 					"include_prompt": map[string]any{"type": "boolean", "description": "Set true to return full task payloads instead of compact summaries"},

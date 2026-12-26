@@ -13,11 +13,11 @@ import (
 )
 
 const (
-	idleFallbackNormal    = 30 * time.Second
-	idleFallbackAsync     = 180 * time.Second
-	maxBrainScanEntries   = 500
-	maxBrainScanSubdirs   = 20
-	maxRunningWatchLimit  = 500
+	idleFallbackNormal   = 30 * time.Second
+	idleFallbackAsync    = 180 * time.Second
+	maxBrainScanEntries  = 500
+	maxBrainScanSubdirs  = 20
+	maxRunningWatchLimit = 500
 )
 
 func (b *Bridge) hasRunningChildConversation(ctx context.Context, ep LSEndpoint, parentID string) bool {

@@ -39,18 +39,18 @@ type auditEvent struct {
 // Store wraps SQLite state (separate immediate-write and WAL read pools), cached revocations,
 // batched async audit writer, and wake channels.
 type Store struct {
-	wdb          *sql.DB
-	rdb          *sql.DB
-	wakeMu       sync.Mutex
-	waiters      map[string]map[chan struct{}]struct{}
-	revokedMu    sync.RWMutex
-	revoked      map[string]int64
-	auditMu      sync.RWMutex
-	auditClosed  bool
-	auditCh      chan auditEvent
-	auditDrops   atomic.Int64
-	lastDropLog  atomic.Int64
-	auditWG      sync.WaitGroup
+	wdb         *sql.DB
+	rdb         *sql.DB
+	wakeMu      sync.Mutex
+	waiters     map[string]map[chan struct{}]struct{}
+	revokedMu   sync.RWMutex
+	revoked     map[string]int64
+	auditMu     sync.RWMutex
+	auditClosed bool
+	auditCh     chan auditEvent
+	auditDrops  atomic.Int64
+	lastDropLog atomic.Int64
+	auditWG     sync.WaitGroup
 }
 
 // Open initializes the SQLite database in WAL mode with schema migrations, 0600 permissions, and read/write pools.
