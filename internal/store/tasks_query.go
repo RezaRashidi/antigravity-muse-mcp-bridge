@@ -83,7 +83,7 @@ func (s *Store) GetTasksByIDs(ids []string) (map[string]*Task, error) {
 
 // ListTasks returns tasks matching optional filters ordered newest-first.
 func (s *Store) ListTasks(toRole, fromRole, status, kind string, limit int) ([]*Task, error) {
-	return s.listTasksInternal("", toRole, fromRole, status, kind, limit, false)
+	return s.listTasksInternal("", toRole, fromRole, status, kind, "", limit, false)
 }
 
 // ListRunningTasks returns running tasks ordered oldest-first so stuck tasks never hide behind newer ones.
@@ -91,11 +91,32 @@ func (s *Store) ListRunningTasks(toRole string, limit int) ([]*Task, error) {
 	if limit <= 0 || limit > 500 {
 		limit = 500
 	}
-	return s.listTasksInternal("", toRole, "", StatusRunning, "", limit, true)
+	return s.listTasksInternal("", toRole, "", StatusRunning, "", "", limit, true)
+}
+
+// GetTaskRunGenAndStatus returns only run_gen and status without reading multi-KB prompt/summary columns.
+func (s *Store) GetTaskRunGenAndStatus(id string) (int, string, error) {
+	var gen int
+	var status string
+	err := s.rdb.QueryRow(`SELECT run_gen, status FROM tasks WHERE id=?`, id).Scan(&gen, &status)
+	if errors.Is(err, sql.ErrNoRows) {
+		return 0, "", ErrNotFound
+	}
+	return gen, status, err
+}
+
+func escapeLikePattern(q string) string {
+	r := strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`)
+	return "%" + r.Replace(strings.TrimSpace(q)) + "%"
 }
 
 // ListTasksSummaryScoped returns compact TaskSummary rows using SQLite substr() without loading multi-KB blobs.
 func (s *Store) ListTasksSummaryScoped(actorRole, direction, status, kind string, limit int) ([]TaskSummary, error) {
+	return s.ListTasksSummaryFiltered(actorRole, direction, status, kind, "", limit)
+}
+
+// ListTasksSummaryFiltered returns compact TaskSummary rows with optional text search across prompt/summary/kind.
+func (s *Store) ListTasksSummaryFiltered(actorRole, direction, status, kind, searchQ string, limit int) ([]TaskSummary, error) {
 	toRole, fromRole, eitherRole := "", "", ""
 	if actorRole != config.RoleAdmin {
 		switch strings.ToLower(strings.TrimSpace(direction)) {
@@ -134,7 +155,12 @@ func (s *Store) ListTasksSummaryScoped(actorRole, direction, status, kind string
 		conds = append(conds, "kind=?")
 		args = append(args, kind)
 	}
-	q := `SELECT id, parent_task_id, from_role, to_role, kind, status,
+	if strings.TrimSpace(searchQ) != "" {
+		pat := escapeLikePattern(searchQ)
+		conds = append(conds, `(prompt LIKE ? ESCAPE '\' OR summary LIKE ? ESCAPE '\' OR kind LIKE ? ESCAPE '\')`)
+		args = append(args, pat, pat, pat)
+	}
+	q := `SELECT id, parent_task_id, from_role, to_role, kind, status, priority, deadline_at,
 		substr(prompt, 1, 201), substr(summary, 1, 201),
 		project_key, git_branch, model, requires_human_approval,
 		result_artifact_ids_json, error_msg, created_at, updated_at
@@ -155,7 +181,7 @@ func (s *Store) ListTasksSummaryScoped(actorRole, direction, status, kind string
 		var reqHuman int
 		var resArtStr string
 		if sErr := rows.Scan(
-			&ts.ID, &ts.ParentTaskID, &ts.FromRole, &ts.ToRole, &ts.Kind, &ts.Status,
+			&ts.ID, &ts.ParentTaskID, &ts.FromRole, &ts.ToRole, &ts.Kind, &ts.Status, &ts.Priority, &ts.DeadlineAt,
 			&ts.PromptPreview, &ts.SummaryPreview,
 			&ts.ProjectKey, &ts.GitBranch, &ts.Model, &reqHuman,
 			&resArtStr, &ts.ErrorMsg, &ts.CreatedAt, &ts.UpdatedAt,
@@ -177,6 +203,11 @@ func (s *Store) ListTasksSummaryScoped(actorRole, direction, status, kind string
 
 // ListTasksScoped enforces role isolation so non-admin callers only see tasks they sent or received.
 func (s *Store) ListTasksScoped(actorRole, direction, status, kind string, limit int) ([]*Task, error) {
+	return s.ListTasksFiltered(actorRole, direction, status, kind, "", limit)
+}
+
+// ListTasksFiltered enforces role isolation and supports optional text search across prompt/summary/kind.
+func (s *Store) ListTasksFiltered(actorRole, direction, status, kind, searchQ string, limit int) ([]*Task, error) {
 	toRole, fromRole, eitherRole := "", "", ""
 	if actorRole != config.RoleAdmin {
 		switch strings.ToLower(strings.TrimSpace(direction)) {
@@ -188,10 +219,10 @@ func (s *Store) ListTasksScoped(actorRole, direction, status, kind string, limit
 			eitherRole = actorRole
 		}
 	}
-	return s.listTasksInternal(eitherRole, toRole, fromRole, status, kind, limit, false)
+	return s.listTasksInternal(eitherRole, toRole, fromRole, status, kind, searchQ, limit, false)
 }
 
-func (s *Store) listTasksInternal(eitherRole, toRole, fromRole, status, kind string, limit int, oldestFirst bool) ([]*Task, error) {
+func (s *Store) listTasksInternal(eitherRole, toRole, fromRole, status, kind, searchQ string, limit int, oldestFirst bool) ([]*Task, error) {
 	if limit <= 0 {
 		limit = 25
 	} else if !oldestFirst && limit > 50 {
@@ -219,6 +250,11 @@ func (s *Store) listTasksInternal(eitherRole, toRole, fromRole, status, kind str
 		conds = append(conds, "kind=?")
 		args = append(args, kind)
 	}
+	if strings.TrimSpace(searchQ) != "" {
+		pat := escapeLikePattern(searchQ)
+		conds = append(conds, `(prompt LIKE ? ESCAPE '\' OR summary LIKE ? ESCAPE '\' OR kind LIKE ? ESCAPE '\')`)
+		args = append(args, pat, pat, pat)
+	}
 	q := taskSelectSQL
 	if len(conds) > 0 {
 		q += " WHERE " + strings.Join(conds, " AND ") // #nosec G202 -- conds are fixed parameterized SQL predicates
@@ -243,4 +279,81 @@ func (s *Store) listTasksInternal(eitherRole, toRole, fromRole, status, kind str
 		out = append(out, t)
 	}
 	return out, rows.Err()
+}
+
+// ListOpenTopics returns only short title + status metadata of open tasks (queued/running/needs_input) without chat text.
+func (s *Store) ListOpenTopics(actorRole, direction string, limit int) ([]TopicItem, error) {
+	if limit <= 0 {
+		limit = 25
+	} else if limit > 50 {
+		limit = 50
+	}
+	conds := []string{"status IN (?, ?, ?)"}
+	args := []any{StatusQueued, StatusRunning, StatusNeedsInput}
+	if actorRole != config.RoleAdmin {
+		switch strings.ToLower(strings.TrimSpace(direction)) {
+		case "inbox":
+			conds = append(conds, "to_role=?")
+			args = append(args, actorRole)
+		case "outbox":
+			conds = append(conds, "from_role=?")
+			args = append(args, actorRole)
+		default:
+			conds = append(conds, "(to_role=? OR from_role=?)")
+			args = append(args, actorRole, actorRole)
+		}
+	}
+	q := `SELECT id, from_role, to_role, kind, status, priority, deadline_at, substr(prompt, 1, 101), updated_at FROM tasks WHERE ` +
+		strings.Join(conds, " AND ") + ` ORDER BY priority DESC, updated_at DESC LIMIT ?` // #nosec G202 -- conds are fixed parameterized SQL predicates
+	args = append(args, limit)
+	rows, err := s.rdb.Query(q, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []TopicItem
+	for rows.Next() {
+		var it TopicItem
+		if err := rows.Scan(&it.ID, &it.FromRole, &it.ToRole, &it.Kind, &it.Status, &it.Priority, &it.DeadlineAt, &it.Title, &it.UpdatedAt); err != nil {
+			return nil, err
+		}
+		it.Title = strings.Join(strings.Fields(strings.TrimSpace(it.Title)), " ")
+		if r := []rune(it.Title); len(r) > 100 {
+			it.Title = string(r[:100]) + "..."
+		}
+		out = append(out, it)
+	}
+	return out, rows.Err()
+}
+
+// MetricsSnapshot returns aggregate task, delivery-time, error, and storage counters for admin /metrics.
+func (s *Store) MetricsSnapshot() (*MetricsSnapshot, error) {
+	snap := &MetricsSnapshot{
+		TasksByStatus: map[string]int64{},
+		AuditDrops:    s.AuditDrops(),
+	}
+	rows, err := s.rdb.Query(`SELECT status, COUNT(*) FROM tasks GROUP BY status`)
+	if err != nil {
+		return nil, err
+	}
+	for rows.Next() {
+		var st string
+		var cnt int64
+		if err := rows.Scan(&st, &cnt); err != nil {
+			_ = rows.Close()
+			return nil, err
+		}
+		snap.TasksByStatus[st] = cnt
+		snap.TotalTasks += cnt
+	}
+	_ = rows.Close()
+
+	var avgSec sql.NullFloat64
+	_ = s.rdb.QueryRow(`SELECT AVG((julianday(updated_at) - julianday(started_at)) * 86400.0) FROM tasks WHERE status=? AND started_at != ''`, StatusDone).Scan(&avgSec)
+	if avgSec.Valid && avgSec.Float64 >= 0 {
+		snap.AvgDeliverySec = avgSec.Float64
+	}
+	_ = s.rdb.QueryRow(`SELECT COUNT(*), COALESCE(SUM(size_bytes), 0) FROM artifacts`).Scan(&snap.ArtifactCount, &snap.ArtifactDiskBytes)
+	_ = s.rdb.QueryRow(`SELECT COUNT(*) FROM uploads`).Scan(&snap.ActiveUploads)
+	return snap, nil
 }

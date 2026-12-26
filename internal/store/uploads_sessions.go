@@ -159,7 +159,12 @@ func (s *Store) deleteInBatches(query string, args ...any) {
 	}
 }
 
-// AddMessage atomically appends a message and only resumes non-human-gated needs_input tasks.
+const (
+	maxMessagesPerTask     = 100
+	maxMessageBytesPerTask = 512 * 1024
+)
+
+// AddMessage atomically appends a message (with per-task count/byte caps) and only resumes non-human-gated needs_input tasks.
 func (s *Store) AddMessage(taskID, fromRole, body string, artifactIDs []string) (*TaskMessage, error) {
 	tx, err := s.wdb.Begin()
 	if err != nil {
@@ -180,6 +185,13 @@ func (s *Store) AddMessage(taskID, fromRole, body string, artifactIDs []string) 
 	if t.Status == StatusNeedsInput && t.RequiresHumanApproval && fromRole != config.RoleAdmin && fromRole != t.ToRole {
 		return nil, ErrHumanApprovalLocked
 	}
+	var msgCount, msgBytes int64
+	if err := tx.QueryRow(`SELECT COUNT(*), COALESCE(SUM(LENGTH(body)), 0) FROM task_messages WHERE task_id=?`, taskID).Scan(&msgCount, &msgBytes); err != nil {
+		return nil, err
+	}
+	if msgCount >= maxMessagesPerTask || msgBytes+int64(len(body)) > maxMessageBytesPerTask {
+		return nil, ErrMessageLimitExceeded
+	}
 	arts := nonNilSlice(artifactIDs)
 	artJSON, _ := json.Marshal(arts)
 	now := nowRFC3339()
@@ -194,7 +206,7 @@ func (s *Store) AddMessage(taskID, fromRole, body string, artifactIDs []string) 
 	}
 	resumed := false
 	if t.Status == StatusNeedsInput && !t.RequiresHumanApproval && fromRole != t.ToRole {
-		uRes, uErr := tx.Exec(`UPDATE tasks SET status=?, updated_at=? WHERE id=? AND status=? AND requires_human_approval=0`,
+		uRes, uErr := tx.Exec(`UPDATE tasks SET status=?, agy_conversation_id='', updated_at=? WHERE id=? AND status=? AND requires_human_approval=0`,
 			StatusQueued, now, taskID, StatusNeedsInput)
 		if uErr != nil {
 			return nil, uErr
@@ -213,9 +225,19 @@ func (s *Store) AddMessage(taskID, fromRole, body string, artifactIDs []string) 
 	return &TaskMessage{ID: msgID, TaskID: taskID, FromRole: fromRole, Body: body, ArtifactIDs: arts, CreatedAt: now}, nil
 }
 
-// ListMessages returns all messages for a task in chronological order.
+// ListMessages returns up to 200 messages for a task in chronological order.
 func (s *Store) ListMessages(taskID string) ([]TaskMessage, error) {
-	rows, err := s.rdb.Query(`SELECT id, task_id, from_role, body, artifact_ids_json, created_at FROM task_messages WHERE task_id=? ORDER BY id ASC`, taskID)
+	return s.ListMessagesPaged(taskID, 200, 0)
+}
+
+// ListMessagesPaged returns paginated messages for a task with id > afterID.
+func (s *Store) ListMessagesPaged(taskID string, limit int, afterID int64) ([]TaskMessage, error) {
+	if limit <= 0 {
+		limit = 50
+	} else if limit > 200 {
+		limit = 200
+	}
+	rows, err := s.rdb.Query(`SELECT id, task_id, from_role, body, artifact_ids_json, created_at FROM task_messages WHERE task_id=? AND id > ? ORDER BY id ASC LIMIT ?`, taskID, afterID, limit)
 	if err != nil {
 		return nil, err
 	}

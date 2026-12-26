@@ -91,11 +91,11 @@ func cmdServe(args []string) error {
 
 	guard := auth.NewGuard(cfg)
 	guard.SetTaskRunGenChecker(func(taskID string) (int, bool) {
-		t, gErr := st.GetTask(taskID)
+		gen, status, gErr := st.GetTaskRunGenAndStatus(taskID)
 		if gErr != nil {
 			return 0, false
 		}
-		return t.RunGen, t.Status == store.StatusRunning
+		return gen, status == store.StatusRunning
 	})
 	artMgr, err := artifacts.NewManager(cfg, st, guard)
 	if err != nil {
@@ -256,6 +256,8 @@ func cmdInit(args []string) error {
 	cfg.PublicURL = strings.TrimRight(strings.TrimSpace(*publicURL), "/")
 	cfg.ListenAddr = strings.TrimSpace(*listenAddr)
 	cfg.SigningSecret = config.RandomHex(32)
+	cfg.TrustedProxyHeader = ""
+	cfg.ApplyDefaults()
 	if strings.TrimSpace(*projSpec) != "" {
 		parts := strings.Split(strings.TrimSpace(*projSpec), ":")
 		if len(parts) < 2 || len(parts) > 3 || parts[0] == "" || parts[1] == "" {

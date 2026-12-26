@@ -104,7 +104,7 @@ func earlyChunk0Allowed(mimeType string, sniff []byte) bool {
 		if base == "application/json" {
 			trimmed := bytes.TrimSpace(sniff)
 			if len(trimmed) == 0 {
-				return len(sniff) < 32
+				return false
 			}
 			switch trimmed[0] {
 			case '{', '[', '"', '-', 't', 'f', 'n', '0', '1', '2', '3', '4', '5', '6', '7', '8', '9':

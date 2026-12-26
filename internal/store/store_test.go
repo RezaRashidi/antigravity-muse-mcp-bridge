@@ -106,4 +106,39 @@ func TestClaimExcludingAndAsyncAuditFlush(t *testing.T) {
 	if _, _, err := st.CreateTask(CreateTaskInput{FromRole: config.RoleMuse, ToRole: config.RoleAntigravity, Kind: "general", Prompt: "p", Params: []byte(`{"a":1,"b":2}`), Model: "flash", IdempotencyKey: "canon1"}); err != ErrIdempotencyConflict {
 		t.Fatalf("changed model with same idempotency_key must return ErrIdempotencyConflict, got %v", err)
 	}
+
+	// Priority + deadline ordering: urgent task must be claimed ahead of older normal tasks.
+	tLow, _, err := st.CreateTask(CreateTaskInput{FromRole: config.RoleMuse, ToRole: config.RoleMuse, Kind: "research", Priority: PriorityLow, Prompt: "low prio"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	tUrg, _, err := st.CreateTask(CreateTaskInput{FromRole: config.RoleMuse, ToRole: config.RoleMuse, Kind: "research", Priority: PriorityUrgent, DeadlineAt: "2026-12-26T12:00:00Z", Prompt: "urgent odirect task"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	claimedUrg, err := st.ClaimNextQueuedTask(config.RoleMuse, "muse-worker", 180)
+	if err != nil || claimedUrg == nil || claimedUrg.ID != tUrg.ID {
+		t.Fatalf("expected urgent task %s claimed before %s, got %+v err=%v", tUrg.ID, tLow.ID, claimedUrg, err)
+	}
+
+	// DeliverResultIfTimedOut must not kill a task whose lease was extended concurrently by HeartbeatTask.
+	if delivered, err := st.DeliverResultIfTimedOut(claimedUrg.ID, claimedUrg.RunGen, 1, false, "timeout"); err != nil || delivered {
+		t.Fatalf("DeliverResultIfTimedOut must respect active lease, got delivered=%v err=%v", delivered, err)
+	}
+
+	// Search q, ListOpenTopics, GetTaskRunGenAndStatus, and MetricsSnapshot work end-to-end.
+	found, err := st.ListTasksSummaryFiltered(config.RoleAdmin, "all", "", "", "odirect", 10)
+	if err != nil || len(found) != 1 || found[0].ID != tUrg.ID {
+		t.Fatalf("expected search q='odirect' to find %s, got %+v err=%v", tUrg.ID, found, err)
+	}
+	topics, err := st.ListOpenTopics(config.RoleMuse, "all", 10)
+	if err != nil || len(topics) == 0 {
+		t.Fatalf("expected non-empty open topics, got %+v err=%v", topics, err)
+	}
+	if gen, status, err := st.GetTaskRunGenAndStatus(claimedUrg.ID); err != nil || gen != claimedUrg.RunGen || status != StatusRunning {
+		t.Fatalf("unexpected GetTaskRunGenAndStatus: gen=%d status=%s err=%v", gen, status, err)
+	}
+	if snap, err := st.MetricsSnapshot(); err != nil || snap.TotalTasks == 0 {
+		t.Fatalf("unexpected MetricsSnapshot: %+v err=%v", snap, err)
+	}
 }

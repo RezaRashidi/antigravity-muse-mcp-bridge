@@ -172,13 +172,14 @@ func (m *Manager) saveConfinedFile(ownerRole, taskID, localPath, filename, mimeT
 	}()
 
 	h := sha256.New()
-	written, copyErr := io.Copy(io.MultiWriter(dst, h), io.LimitReader(src, cfg.MaxArtifactBytes+1))
+	// Cap read strictly at st.Size()+1 so a concurrently growing file cannot bypass disk reservation or quota.
+	written, copyErr := io.Copy(io.MultiWriter(dst, h), io.LimitReader(src, st.Size()+1))
 	var syncErr error
-	if copyErr == nil && written > 0 && written <= cfg.MaxArtifactBytes {
+	if copyErr == nil && written == st.Size() && written > 0 && written <= cfg.MaxArtifactBytes {
 		syncErr = dst.Sync()
 	}
 	closeErr := dst.Close()
-	if copyErr != nil || syncErr != nil || closeErr != nil || written == 0 || written > cfg.MaxArtifactBytes {
+	if copyErr != nil || syncErr != nil || closeErr != nil || written != st.Size() || written == 0 || written > cfg.MaxArtifactBytes {
 		return nil, fmt.Errorf("flush artifact failed")
 	}
 	if err := os.Rename(tmpPath, finalPath); err != nil {

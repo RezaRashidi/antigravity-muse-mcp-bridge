@@ -13,7 +13,38 @@ const (
 	StatusDone       = "done"
 	StatusFailed     = "failed"
 	StatusCanceled   = "canceled"
+
+	PriorityLow    = 0
+	PriorityNormal = 1
+	PriorityHigh   = 2
+	PriorityUrgent = 3
 )
+
+// IsMediaKind reports whether kind normally produces media output files and requires artifact_ids on done unless no_artifact=true.
+func IsMediaKind(kind string) bool {
+	switch kind {
+	case "media_task", "generate_image", "edit_image", "generate_video", "text_to_speech":
+		return true
+	default:
+		return false
+	}
+}
+
+// ParsePriority maps string/numeric priority names to 0..3 (default PriorityNormal=1).
+func ParsePriority(raw string) (int, bool) {
+	switch raw {
+	case "", "normal", "1":
+		return PriorityNormal, true
+	case "low", "0":
+		return PriorityLow, true
+	case "high", "2":
+		return PriorityHigh, true
+	case "urgent", "3":
+		return PriorityUrgent, true
+	default:
+		return PriorityNormal, false
+	}
+}
 
 // AllowedMuseKinds lists the 9 task templates supported by Muse's worker.
 var AllowedMuseKinds = map[string]bool{
@@ -48,6 +79,8 @@ type Task struct {
 	ToRole                string          `json:"to"`
 	Kind                  string          `json:"kind"`
 	Status                string          `json:"status"`
+	Priority              int             `json:"priority"`
+	DeadlineAt            string          `json:"deadline_at,omitempty"`
 	Prompt                string          `json:"prompt"`
 	Params                json.RawMessage `json:"params,omitempty"`
 	ProjectKey            string          `json:"project_key,omitempty"`
@@ -80,6 +113,8 @@ type TaskSummary struct {
 	ToRole                string   `json:"to"`
 	Kind                  string   `json:"kind"`
 	Status                string   `json:"status"`
+	Priority              int      `json:"priority"`
+	DeadlineAt            string   `json:"deadline_at,omitempty"`
 	PromptPreview         string   `json:"prompt_preview,omitempty"`
 	SummaryPreview        string   `json:"summary_preview,omitempty"`
 	ProjectKey            string   `json:"project_key,omitempty"`
@@ -144,6 +179,30 @@ type AuditEntry struct {
 	CreatedAt string `json:"created_at"`
 }
 
+// TopicItem is a minimal open-task view for list_topics (no chat text or full prompts).
+type TopicItem struct {
+	ID         string `json:"task_id"`
+	FromRole   string `json:"from"`
+	ToRole     string `json:"to"`
+	Kind       string `json:"kind"`
+	Status     string `json:"status"`
+	Priority   int    `json:"priority"`
+	DeadlineAt string `json:"deadline_at,omitempty"`
+	Title      string `json:"title"`
+	UpdatedAt  string `json:"updated_at"`
+}
+
+// MetricsSnapshot summarizes queue, delivery, error, and storage health for admin /metrics.
+type MetricsSnapshot struct {
+	TasksByStatus     map[string]int64 `json:"tasks_by_status"`
+	TotalTasks        int64            `json:"total_tasks"`
+	AvgDeliverySec    float64          `json:"avg_delivery_sec"`
+	ArtifactCount     int64            `json:"artifact_count"`
+	ArtifactDiskBytes int64            `json:"artifact_disk_bytes"`
+	ActiveUploads     int64            `json:"active_uploads"`
+	AuditDrops        int64            `json:"audit_drops"`
+}
+
 // CreateTaskInput holds validated fields for creating a new task.
 type CreateTaskInput struct {
 	ParentTaskID   string
@@ -151,6 +210,8 @@ type CreateTaskInput struct {
 	FromRole       string
 	ToRole         string
 	Kind           string
+	Priority       int
+	DeadlineAt     string
 	Prompt         string
 	Params         json.RawMessage
 	ProjectKey     string
@@ -158,6 +219,7 @@ type CreateTaskInput struct {
 	Model          string
 	ArtifactIDs    []string
 	MaxHops        int
+	MaxQueued      int
 }
 
 func nowRFC3339() string {

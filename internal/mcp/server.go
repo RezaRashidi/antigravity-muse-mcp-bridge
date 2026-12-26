@@ -169,6 +169,7 @@ func (s *Server) registerToolsForRole(srv *sdkmcp.Server, role string) {
 		"get_task":           s.toolGetTask,
 		"wait_task_result":   s.toolWaitTaskResult,
 		"list_tasks":         s.toolListTasks,
+		"list_topics":        s.toolListTopics,
 		"post_task_message":  s.toolPostMessage,
 		"request_input":      s.toolRequestInput,
 		"heartbeat_task":     s.toolHeartbeat,
@@ -213,9 +214,10 @@ func (s *Server) Wait() {
 	s.bgWG.Wait()
 }
 
-// RegisterRoutes mounts /mcp and /healthz cleanly without redirects.
+// RegisterRoutes mounts /mcp, /healthz, and admin /metrics cleanly without redirects.
 func (s *Server) RegisterRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("/mcp", s.handleMCP)
+	mux.HandleFunc("/metrics", s.handleMetrics)
 	mux.HandleFunc("/healthz", func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodGet && r.Method != http.MethodHead {
 			w.Header().Set("Allow", "GET, HEAD")
@@ -253,7 +255,8 @@ func (s *Server) handleMCP(w http.ResponseWriter, r *http.Request) {
 	}
 	p, ok, staleValidSig := s.guard.AuthenticateDetailed(r)
 	if !ok {
-		if !staleValidSig && (!s.guard.AllowAuthFailRate(ip, 15, 30) || !s.guard.AllowIPRate(ip, "mcp_unauth_ip", 60, 120)) {
+		// Always rate-limit unauthenticated requests per IP even on staleValidSig so expired amt.* tokens cannot flood SQLite/HMAC.
+		if !s.guard.AllowIPRate(ip, "mcp_unauth_ip", 60, 120) || (!staleValidSig && !s.guard.AllowAuthFailRate(ip, 15, 30)) {
 			writeRPCErrorHTTP(w, http.StatusTooManyRequests, nil, -32002, "too many authentication failures")
 			return
 		}

@@ -30,6 +30,8 @@ func (s *Server) toolCreateTask(ctx context.Context, req *sdkmcp.CallToolRequest
 		Kind           string          `json:"kind"`
 		Prompt         string          `json:"prompt"`
 		Params         json.RawMessage `json:"params"`
+		Priority       string          `json:"priority"`
+		DeadlineAt     string          `json:"deadline_at"`
 		ProjectKey     string          `json:"project_key"`
 		GitBranch      string          `json:"git_branch"`
 		Model          string          `json:"model"`
@@ -43,6 +45,8 @@ func (s *Server) toolCreateTask(ctx context.Context, req *sdkmcp.CallToolRequest
 	}
 	in.Kind = strings.ToLower(strings.TrimSpace(in.Kind))
 	in.Prompt = strings.TrimSpace(in.Prompt)
+	in.Priority = strings.ToLower(strings.TrimSpace(in.Priority))
+	in.DeadlineAt = strings.TrimSpace(in.DeadlineAt)
 	in.ProjectKey = strings.TrimSpace(in.ProjectKey)
 	in.Model = strings.TrimSpace(in.Model)
 	in.ParentTaskID = strings.TrimSpace(in.ParentTaskID)
@@ -50,8 +54,19 @@ func (s *Server) toolCreateTask(ctx context.Context, req *sdkmcp.CallToolRequest
 	if in.Prompt == "" || utf8.RuneCountInString(in.Prompt) > 32000 || len(in.Prompt) > 128000 {
 		return toolErr("prompt is required (max 32000 chars)")
 	}
-	if len(in.ArtifactIDs) > 20 || len(in.Params) > 16*1024 || len(in.Model) > 64 || len(in.IdempotencyKey) > 128 || len(in.GitBranch) > 120 || len(in.ParentTaskID) > 128 || len(in.ProjectKey) > 128 {
+	if len(in.ArtifactIDs) > 20 || len(in.Params) > 16*1024 || len(in.Model) > 64 || len(in.IdempotencyKey) > 128 || len(in.GitBranch) > 120 || len(in.ParentTaskID) > 128 || len(in.ProjectKey) > 128 || len(in.DeadlineAt) > 64 {
 		return toolErr("field limit exceeded")
+	}
+	prio, okPrio := store.ParsePriority(in.Priority)
+	if !okPrio {
+		return toolErr("invalid priority (expected low, normal, high, or urgent)")
+	}
+	if in.DeadlineAt != "" {
+		dl, err := time.Parse(time.RFC3339, in.DeadlineAt)
+		if err != nil {
+			return toolErr("deadline_at must be a valid RFC3339 timestamp")
+		}
+		in.DeadlineAt = dl.UTC().Format(time.RFC3339)
 	}
 
 	toRole := ""
@@ -117,6 +132,8 @@ func (s *Server) toolCreateTask(ctx context.Context, req *sdkmcp.CallToolRequest
 		FromRole:       p.Role,
 		ToRole:         toRole,
 		Kind:           in.Kind,
+		Priority:       prio,
+		DeadlineAt:     in.DeadlineAt,
 		Prompt:         in.Prompt,
 		Params:         in.Params,
 		ProjectKey:     in.ProjectKey,
@@ -243,6 +260,7 @@ func (s *Server) toolDeliverResult(ctx context.Context, req *sdkmcp.CallToolRequ
 		Status      string          `json:"status"`
 		Summary     string          `json:"summary"`
 		ArtifactIDs []string        `json:"artifact_ids"`
+		NoArtifact  bool            `json:"no_artifact"`
 		GitBranch   string          `json:"git_branch"`
 		Metadata    json.RawMessage `json:"metadata"`
 	}
@@ -263,10 +281,16 @@ func (s *Server) toolDeliverResult(ctx context.Context, req *sdkmcp.CallToolRequ
 			return toolErr("invalid git_branch format")
 		}
 	}
+	normStatus := strings.ToLower(strings.TrimSpace(in.Status))
+	if normStatus == store.StatusDone && len(in.ArtifactIDs) == 0 && !in.NoArtifact {
+		if existing, gErr := s.store.GetTask(in.TaskID); gErr == nil && store.IsMediaKind(existing.Kind) {
+			return toolErr("media task (" + existing.Kind + ") cannot be marked done without artifact_ids; upload output via upload_artifact first or pass no_artifact=true explicitly")
+		}
+	}
 	if err := s.art.ValidateAccessForTask(in.ArtifactIDs, p.Role, p.ScopedTaskID); err != nil {
 		return toolErr(err.Error())
 	}
-	t, changed, err := s.store.DeliverResultWithChanged(in.TaskID, p.Role, strings.ToLower(strings.TrimSpace(in.Status)), strings.TrimSpace(in.Summary), in.ArtifactIDs, branch, in.Metadata)
+	t, changed, err := s.store.DeliverResultFenced(in.TaskID, p.Role, p.ScopedRunGen, normStatus, strings.TrimSpace(in.Summary), in.ArtifactIDs, branch, in.Metadata)
 	if err != nil {
 		return toolErr(err.Error())
 	}

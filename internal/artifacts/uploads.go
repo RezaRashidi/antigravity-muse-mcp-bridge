@@ -310,6 +310,11 @@ func (m *Manager) handleUploadByID(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
+	if err := f.Sync(); err != nil {
+		_ = f.Truncate(offset)
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "failed to flush chunk"})
+		return
+	}
 	if err := m.store.UpdateUploadProgress(u.ID, newOff, shaState); err != nil {
 		_ = f.Truncate(offset)
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "failed to update upload offset"})

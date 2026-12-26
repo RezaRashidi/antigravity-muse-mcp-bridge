@@ -146,6 +146,9 @@ func TestMIMEHardeningReaperConfinementAndScopedUploadSession(t *testing.T) {
 	if earlyChunk0Allowed("application/json", bytes.Repeat([]byte(" "), 40)) {
 		t.Fatal("earlyChunk0Allowed must reject 40-byte whitespace-only JSON")
 	}
+	if earlyChunk0Allowed("application/json", []byte(" ")) {
+		t.Fatal("earlyChunk0Allowed must reject 1-byte whitespace-only JSON")
+	}
 
 	// 9. Expired signed URLs without Authorization header MUST NOT trigger global IP auth lockout.
 	for i := 0; i < 20; i++ {

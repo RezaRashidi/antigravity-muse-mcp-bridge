@@ -80,7 +80,11 @@ func collectMessageArtifactIDs(msgs []store.TaskMessage) []string {
 }
 
 func (s *Server) buildTaskPayload(t *store.Task, role string, extra map[string]any) map[string]any {
-	msgs, _ := s.store.ListMessages(t.ID)
+	return s.buildTaskPayloadPaged(t, role, 50, 0, extra)
+}
+
+func (s *Server) buildTaskPayloadPaged(t *store.Task, role string, msgLimit int, msgAfterID int64, extra map[string]any) map[string]any {
+	msgs, _ := s.store.ListMessagesPaged(t.ID, msgLimit, msgAfterID)
 	payload := map[string]any{
 		"task":             t,
 		"messages":         msgs,
@@ -99,7 +103,9 @@ func (s *Server) buildTaskPayload(t *store.Task, role string, extra map[string]a
 func (s *Server) toolGetTask(ctx context.Context, req *sdkmcp.CallToolRequest) (*sdkmcp.CallToolResult, error) {
 	p := metaFromCtx(ctx).p
 	var in struct {
-		TaskID string `json:"task_id"`
+		TaskID         string `json:"task_id"`
+		MessageLimit   int    `json:"message_limit"`
+		MessageAfterID int64  `json:"message_after_id"`
 	}
 	if err := json.Unmarshal(req.Params.Arguments, &in); err != nil || strings.TrimSpace(in.TaskID) == "" {
 		return toolErr("task_id is required")
@@ -121,7 +127,7 @@ func (s *Server) toolGetTask(ctx context.Context, req *sdkmcp.CallToolRequest) (
 	if p.Role != config.RoleAdmin && t.FromRole != p.Role && t.ToRole != p.Role {
 		return toolErr("task not found")
 	}
-	return toolOK(s.buildTaskPayload(t, p.Role, nil))
+	return toolOK(s.buildTaskPayloadPaged(t, p.Role, in.MessageLimit, in.MessageAfterID, nil))
 }
 
 func isTaskResultReady(status string) bool {
@@ -258,20 +264,42 @@ func (s *Server) toolListTasks(ctx context.Context, req *sdkmcp.CallToolRequest)
 		Direction     string `json:"direction"`
 		Status        string `json:"status"`
 		Kind          string `json:"kind"`
+		Query         string `json:"q"`
 		Limit         int    `json:"limit"`
 		IncludePrompt bool   `json:"include_prompt"`
 	}
 	_ = json.Unmarshal(req.Params.Arguments, &in)
+	in.Query = strings.TrimSpace(in.Query)
+	if len(in.Query) > 120 {
+		return toolErr("q exceeds 120 chars")
+	}
 	if in.IncludePrompt {
-		tasks, err := s.store.ListTasksScoped(p.Role, in.Direction, strings.TrimSpace(in.Status), strings.TrimSpace(in.Kind), in.Limit)
+		tasks, err := s.store.ListTasksFiltered(p.Role, in.Direction, strings.TrimSpace(in.Status), strings.TrimSpace(in.Kind), in.Query, in.Limit)
 		if err != nil {
 			return toolErr(err.Error())
 		}
 		return toolOK(map[string]any{"tasks": tasks, "count": len(tasks)})
 	}
-	summaries, err := s.store.ListTasksSummaryScoped(p.Role, in.Direction, strings.TrimSpace(in.Status), strings.TrimSpace(in.Kind), in.Limit)
+	summaries, err := s.store.ListTasksSummaryFiltered(p.Role, in.Direction, strings.TrimSpace(in.Status), strings.TrimSpace(in.Kind), in.Query, in.Limit)
 	if err != nil {
 		return toolErr(err.Error())
 	}
 	return toolOK(map[string]any{"tasks": summaries, "count": len(summaries)})
+}
+
+func (s *Server) toolListTopics(ctx context.Context, req *sdkmcp.CallToolRequest) (*sdkmcp.CallToolResult, error) {
+	p := metaFromCtx(ctx).p
+	if p.ScopedTaskID != "" {
+		return toolErr("task-scoped token cannot list topics")
+	}
+	var in struct {
+		Direction string `json:"direction"`
+		Limit     int    `json:"limit"`
+	}
+	_ = json.Unmarshal(req.Params.Arguments, &in)
+	topics, err := s.store.ListOpenTopics(p.Role, in.Direction, in.Limit)
+	if err != nil {
+		return toolErr(err.Error())
+	}
+	return toolOK(map[string]any{"topics": topics, "count": len(topics)})
 }

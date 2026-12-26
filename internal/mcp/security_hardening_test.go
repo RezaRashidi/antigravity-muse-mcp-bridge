@@ -772,15 +772,15 @@ func TestRound2SecurityAndReliabilityFixes(t *testing.T) {
 		t.Fatalf("expected 201 on 64-chunk complete, got %d", respComp.StatusCode)
 	}
 
-	// 8. PRAGMA user_version is set to 4 so schema migrations do not re-run on every startup.
+	// 8. PRAGMA user_version is set to 5 so schema migrations do not re-run on every startup.
 	rawDB, err := sql.Open("sqlite3", h.cfg.DBPath)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer rawDB.Close()
 	var ver int
-	if err := rawDB.QueryRow(`PRAGMA user_version`).Scan(&ver); err != nil || ver != 4 {
-		t.Fatalf("expected PRAGMA user_version=4, got %d err=%v", ver, err)
+	if err := rawDB.QueryRow(`PRAGMA user_version`).Scan(&ver); err != nil || ver != 5 {
+		t.Fatalf("expected PRAGMA user_version=5, got %d err=%v", ver, err)
 	}
 
 	// 9. Phase 1-3: CrossOriginProtection (Sec-Fetch-Site), LoadCredential=, and ephemeral task-scoped tokens.
@@ -884,5 +884,59 @@ func TestRound2SecurityAndReliabilityFixes(t *testing.T) {
 	dlLinkedResp.Body.Close()
 	if dlLinkedResp.StatusCode != http.StatusOK {
 		t.Fatalf("scoped token should download input artifact linked via task_artifacts, got %d", dlLinkedResp.StatusCode)
+	}
+
+	// 10. Media task cannot be marked done without artifact_ids unless no_artifact=true is explicitly passed.
+	mediaTask, _, err := h.store.CreateTask(store.CreateTaskInput{FromRole: config.RoleMuse, ToRole: config.RoleAntigravity, Kind: "media_task", Prompt: "draw a dog"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = h.store.ClaimNextQueuedTask(config.RoleAntigravity, "agy-bridge", 180)
+	_, resNoArt := h.callMCP(t, h.agyTok, "", "", map[string]any{
+		"jsonrpc": "2.0", "id": 230, "method": "tools/call",
+		"params": map[string]any{"name": "deliver_result", "arguments": map[string]any{
+			"task_id": mediaTask.ID, "status": "done", "summary": "forgot artifact",
+		}},
+	})
+	if _, isErr := decodeToolResult(t, resNoArt); !isErr {
+		t.Fatal("media_task done without artifact_ids must be rejected unless no_artifact=true")
+	}
+	_, resExplicit := h.callMCP(t, h.agyTok, "", "", map[string]any{
+		"jsonrpc": "2.0", "id": 231, "method": "tools/call",
+		"params": map[string]any{"name": "deliver_result", "arguments": map[string]any{
+			"task_id": mediaTask.ID, "status": "done", "summary": "intentionally text-only", "no_artifact": true,
+		}},
+	})
+	if _, isErr := decodeToolResult(t, resExplicit); isErr {
+		t.Fatal("media_task done with no_artifact=true should succeed")
+	}
+
+	// 11. /metrics is strictly admin-only (403 for muse, 200 for admin) and list_topics works for muse.
+	reqM, _ := http.NewRequest(http.MethodGet, h.ts.URL+"/metrics", nil)
+	reqM.Header.Set("Authorization", "Bearer "+h.museTok)
+	respM, err := http.DefaultClient.Do(reqM)
+	if err != nil {
+		t.Fatal(err)
+	}
+	respM.Body.Close()
+	if respM.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 on /metrics for muse role, got %d", respM.StatusCode)
+	}
+	reqAdm, _ := http.NewRequest(http.MethodGet, h.ts.URL+"/metrics", nil)
+	reqAdm.Header.Set("Authorization", "Bearer "+h.adminTok)
+	respAdm, err := http.DefaultClient.Do(reqAdm)
+	if err != nil {
+		t.Fatal(err)
+	}
+	respAdm.Body.Close()
+	if respAdm.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 on /metrics for admin role, got %d", respAdm.StatusCode)
+	}
+	_, resTopics := h.callMCP(t, h.museTok, "", "", map[string]any{
+		"jsonrpc": "2.0", "id": 232, "method": "tools/call",
+		"params": map[string]any{"name": "list_topics", "arguments": map[string]any{"limit": 10}},
+	})
+	if _, isErr := decodeToolResult(t, resTopics); isErr {
+		t.Fatal("list_topics should succeed for muse role")
 	}
 }

@@ -13,7 +13,7 @@ import (
 const taskSelectSQL = `
 SELECT
 	id, parent_task_id, root_task_id, hop_count, idempotency_key,
-	from_role, to_role, kind, status, prompt, params_json,
+	from_role, to_role, kind, status, priority, deadline_at, prompt, params_json,
 	project_key, git_branch, model, artifact_ids_json, agy_conversation_id,
 	requires_human_approval, human_approved, question, claimed_by, lease_expires_at,
 	dispatch_attempts, next_dispatch_at, run_gen, started_at,
@@ -31,7 +31,7 @@ func scanTask(sc rowScanner) (*Task, error) {
 	var humanApp sql.NullInt64
 	if err := sc.Scan(
 		&t.ID, &t.ParentTaskID, &t.RootTaskID, &t.HopCount, &t.IdempotencyKey,
-		&t.FromRole, &t.ToRole, &t.Kind, &t.Status, &t.Prompt, &paramsStr,
+		&t.FromRole, &t.ToRole, &t.Kind, &t.Status, &t.Priority, &t.DeadlineAt, &t.Prompt, &paramsStr,
 		&t.ProjectKey, &t.GitBranch, &t.Model, &artStr, &t.AgyConversationID,
 		&reqHuman, &humanApp, &t.Question, &t.ClaimedBy, &t.LeaseExpiresAt,
 		&t.DispatchAttempts, &t.NextDispatchAt, &t.RunGen, &t.StartedAt,

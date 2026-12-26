@@ -2,12 +2,14 @@
 package config
 
 import (
+	"bytes"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -53,9 +55,7 @@ type Config struct {
 	DBPath                     string                   `json:"db_path"`
 	ArtifactDir                string                   `json:"artifact_dir"`
 	SigningSecret              string                   `json:"signing_secret"`
-	SigningKeyID               string                   `json:"signing_key_id,omitempty"`
 	PreviousSigningSecret      string                   `json:"previous_signing_secret,omitempty"`
-	PreviousSigningKeyID       string                   `json:"previous_signing_key_id,omitempty"`
 	Tokens                     []TokenRecord            `json:"tokens"`
 	AllowedProjects            map[string]ProjectTarget `json:"allowed_projects"`
 	DefaultProjectKey          string                   `json:"default_project_key"`
@@ -117,8 +117,14 @@ func LoadRaw(path string) (*Config, error) {
 	cfg := DefaultConfig()
 	// Clear default TrustedProxyHeader before unmarshal so ApplyDefaults can detect omitted field on loopback URLs.
 	cfg.TrustedProxyHeader = ""
-	if err := json.Unmarshal(raw, &cfg); err != nil {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&cfg); err != nil {
 		return nil, fmt.Errorf("parse config %s: %w", path, err)
+	}
+	var extra any
+	if err := dec.Decode(&extra); err != io.EOF {
+		return nil, fmt.Errorf("parse config %s: unexpected trailing JSON data", path)
 	}
 	cfg.ApplyDefaults()
 	return &cfg, nil

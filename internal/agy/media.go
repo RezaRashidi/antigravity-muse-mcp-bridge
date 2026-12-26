@@ -89,8 +89,15 @@ func (b *Bridge) GenerateImage(ctx context.Context, ownerRole, prompt, aspectRat
 }
 
 func (b *Bridge) extractTranscriptReply(convID string) string {
-	p := filepath.Join(b.cfgNow().AntigravityHome, "brain", convID, ".system_generated", "logs", "transcript.jsonl")
-	f, err := os.Open(p) // #nosec G304 -- internal conversation transcript path
+	if !isSafeConvID(convID) {
+		return ""
+	}
+	rootFS, err := os.OpenRoot(filepath.Join(b.cfgNow().AntigravityHome, "brain", convID))
+	if err != nil {
+		return ""
+	}
+	defer rootFS.Close()
+	f, err := rootFS.Open(filepath.Join(".system_generated", "logs", "transcript.jsonl"))
 	if err != nil {
 		return ""
 	}

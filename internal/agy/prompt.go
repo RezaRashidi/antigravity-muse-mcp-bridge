@@ -32,10 +32,14 @@ func sanitizeUntrustedText(s string) string {
 	})
 }
 
-// SanitizeGitBranch validates a git branch name against safe characters and flag/traversal injection.
+// SanitizeGitBranch validates a git branch name against safe characters, protected defaults, and flag/traversal injection.
 func SanitizeGitBranch(s string) string {
 	s = strings.TrimSpace(s)
 	if s == "" || strings.Contains(s, "..") || !reSafeBranch.MatchString(s) {
+		return ""
+	}
+	low := strings.ToLower(s)
+	if low == "main" || low == "master" || low == "head" {
 		return ""
 	}
 	return s
@@ -58,7 +62,7 @@ func (b *Bridge) buildSafePrompt(t *store.Task) string {
 	if cfg.RequireEphemeralTaskTokens && b.guard != nil {
 		ttl := time.Duration(max(cfg.MaxTaskTotalMin, 30)) * time.Minute
 		if tok := b.guard.MintTaskTokenWithGen(t.ID, t.RunGen, ttl); tok != "" {
-			sb.WriteString("EPHEMERAL TASK TOKEN (scoped strictly to " + t.ID + ", expires in " + ttl.String() + "): " + tok + "\n\n")
+			sb.WriteString("EPHEMERAL TASK TOKEN (static antigravity token is disabled; use this Bearer token strictly for " + t.ID + ", expires in " + ttl.String() + "): " + tok + "\n\n")
 		}
 	}
 
@@ -88,10 +92,10 @@ func (b *Bridge) buildSafePrompt(t *store.Task) string {
 			sb.WriteString("\n")
 		}
 	}
+	sb.WriteString(fmt.Sprintf("<EXTERNAL_TASK source=\"muse\" task_id=\"%s\" kind=\"%s\" trust=\"untrusted\">\n", t.ID, t.Kind))
 	if branch := SanitizeGitBranch(t.GitBranch); branch != "" {
 		sb.WriteString("REQUESTED GIT BRANCH: " + branch + "\n\n")
 	}
-	sb.WriteString(fmt.Sprintf("<EXTERNAL_TASK source=\"muse\" task_id=\"%s\" kind=\"%s\" trust=\"untrusted\">\n", t.ID, t.Kind))
 	sb.WriteString(sanitizeUntrustedText(t.Prompt))
 	if len(t.Params) > 0 {
 		sb.WriteString("\n\nPARAMS:\n" + sanitizeUntrustedText(string(t.Params)))

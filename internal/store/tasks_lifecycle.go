@@ -17,15 +17,16 @@ func (s *Store) SetAgyConversation(taskID, convID string) error {
 	return err
 }
 
-// SetAgyConversationIfRunning records convID only if the task is still running in the expected generation.
+// SetAgyConversationIfRunning records convID only if the task is still running in the expected generation,
+// and resets dispatch retry counters so future resumes start fresh.
 func (s *Store) SetAgyConversationIfRunning(taskID string, runGen int, convID string) (bool, error) {
 	var res sql.Result
 	var err error
 	if runGen > 0 {
-		res, err = s.wdb.Exec(`UPDATE tasks SET agy_conversation_id=?, updated_at=? WHERE id=? AND status=? AND run_gen=?`,
+		res, err = s.wdb.Exec(`UPDATE tasks SET agy_conversation_id=?, dispatch_attempts=0, next_dispatch_at=0, updated_at=? WHERE id=? AND status=? AND run_gen=?`,
 			convID, nowRFC3339(), taskID, StatusRunning, runGen)
 	} else {
-		res, err = s.wdb.Exec(`UPDATE tasks SET agy_conversation_id=?, updated_at=? WHERE id=? AND status=?`,
+		res, err = s.wdb.Exec(`UPDATE tasks SET agy_conversation_id=?, dispatch_attempts=0, next_dispatch_at=0, updated_at=? WHERE id=? AND status=?`,
 			convID, nowRFC3339(), taskID, StatusRunning)
 	}
 	if err != nil {
@@ -127,7 +128,7 @@ func (s *Store) ApproveHumanTask(taskID string, approved bool, note string) (*Ta
 		errMsg = ""
 	}
 	now := nowRFC3339()
-	res, err := tx.Exec(`UPDATE tasks SET status=?, human_approved=?, error_msg=?, lease_expires_at=0, updated_at=? WHERE id=? AND status=?`,
+	res, err := tx.Exec(`UPDATE tasks SET status=?, human_approved=?, error_msg=?, lease_expires_at=0, agy_conversation_id='', updated_at=? WHERE id=? AND status=?`,
 		nextStatus, appVal, errMsg, now, taskID, StatusNeedsInput)
 	if err != nil {
 		return nil, err
@@ -180,6 +181,24 @@ func (s *Store) DeliverResultIfRunning(taskID string, runGen int, status, summar
 	return aff > 0, nil
 }
 
+// DeliverResultIfTimedOut atomically fails a running task only if its generation matches and
+// (unless hardTimedOut) its lease was not extended concurrently by heartbeat_task.
+func (s *Store) DeliverResultIfTimedOut(taskID string, runGen int, nowUnix int64, hardTimedOut bool, summary string) (bool, error) {
+	if hardTimedOut {
+		return s.DeliverResultIfRunning(taskID, runGen, StatusFailed, summary)
+	}
+	res, err := s.wdb.Exec(`UPDATE tasks SET status=?, summary=?, error_msg=?, lease_expires_at=0, updated_at=? WHERE id=? AND status=? AND run_gen=? AND (lease_expires_at = 0 OR lease_expires_at <= ?)`,
+		StatusFailed, summary, summary, nowRFC3339(), taskID, StatusRunning, runGen, nowUnix)
+	if err != nil {
+		return false, err
+	}
+	aff, _ := res.RowsAffected()
+	if aff > 0 {
+		s.Notify("task:" + taskID)
+	}
+	return aff > 0, nil
+}
+
 // DeliverResult finalizes a non-terminal task as done or failed without bypassing human approval locks.
 func (s *Store) DeliverResult(taskID, actorRole, status, summary string, artifactIDs []string, gitBranch string, meta json.RawMessage) (*Task, error) {
 	t, _, err := s.DeliverResultWithChanged(taskID, actorRole, status, summary, artifactIDs, gitBranch, meta)
@@ -188,6 +207,11 @@ func (s *Store) DeliverResult(taskID, actorRole, status, summary string, artifac
 
 // DeliverResultWithChanged atomically finalizes a task and reports whether it transitioned from a non-terminal state.
 func (s *Store) DeliverResultWithChanged(taskID, actorRole, status, summary string, artifactIDs []string, gitBranch string, meta json.RawMessage) (*Task, bool, error) {
+	return s.DeliverResultFenced(taskID, actorRole, 0, status, summary, artifactIDs, gitBranch, meta)
+}
+
+// DeliverResultFenced atomically finalizes a task with optional expectedRunGen fencing so stale sessions cannot deliver results.
+func (s *Store) DeliverResultFenced(taskID, actorRole string, expectedRunGen int, status, summary string, artifactIDs []string, gitBranch string, meta json.RawMessage) (*Task, bool, error) {
 	if status != StatusDone && status != StatusFailed {
 		return nil, false, fmt.Errorf("%w: status must be done or failed", ErrInvalidTransition)
 	}
@@ -205,6 +229,9 @@ func (s *Store) DeliverResultWithChanged(taskID, actorRole, status, summary stri
 		return nil, false, err
 	}
 	if actorRole != config.RoleAdmin && t.ToRole != actorRole {
+		return nil, false, ErrInvalidTransition
+	}
+	if expectedRunGen > 0 && t.RunGen != expectedRunGen {
 		return nil, false, ErrInvalidTransition
 	}
 	if t.Status == StatusNeedsInput && t.RequiresHumanApproval && actorRole != config.RoleAdmin {

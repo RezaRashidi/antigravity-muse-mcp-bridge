@@ -97,11 +97,11 @@ func taskStartTime(t *store.Task) time.Time {
 	return time.Time{}
 }
 
-func (b *Bridge) taskTimedOut(t *store.Task, now time.Time) bool {
+func (b *Bridge) taskTimedOut(t *store.Task, now time.Time) (timedOut bool, hardTimedOut bool) {
 	cfg := b.cfgNow()
 	started := taskStartTime(t)
 	if started.IsZero() {
-		return false
+		return false, false
 	}
 	baseDur := time.Duration(cfg.TaskTimeoutMin) * time.Minute
 	maxTotalMin := cfg.MaxTaskTotalMin
@@ -109,6 +109,9 @@ func (b *Bridge) taskTimedOut(t *store.Task, now time.Time) bool {
 		maxTotalMin = cfg.TaskTimeoutMin
 	}
 	hardDeadline := started.Add(time.Duration(maxTotalMin) * time.Minute)
+	if now.After(hardDeadline) {
+		return true, true
+	}
 	deadline := started.Add(baseDur)
 	if t.LeaseExpiresAt > 0 {
 		leaseWatch := time.Unix(t.LeaseExpiresAt, 0).Add(-30 * time.Second)
@@ -116,10 +119,7 @@ func (b *Bridge) taskTimedOut(t *store.Task, now time.Time) bool {
 			deadline = leaseWatch
 		}
 	}
-	if deadline.After(hardDeadline) {
-		deadline = hardDeadline
-	}
-	return now.After(deadline)
+	return now.After(deadline), false
 }
 
 func (b *Bridge) watchRunning(ctx context.Context) {
@@ -155,17 +155,20 @@ func (b *Bridge) watchRunning(ctx context.Context) {
 	now := time.Now()
 	var live []*store.Task
 	for _, t := range tasks {
-		if b.taskTimedOut(t, now) {
-			if t.AgyConversationID != "" {
-				cCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
-				if err := b.CancelConversation(cCtx, t.AgyConversationID); err != nil {
-					b.EnqueueCancel(t.AgyConversationID)
+		if timedOut, hard := b.taskTimedOut(t, now); timedOut {
+			// Atomically fail in DB first (guarded by run_gen + lease) before canceling so a concurrent heartbeat is never killed.
+			delivered, _ := b.store.DeliverResultIfTimedOut(t.ID, t.RunGen, now.Unix()+30, hard, "task timed out in Antigravity")
+			if delivered {
+				if b.guard != nil {
+					b.guard.InvalidateTaskCache(t.ID)
 				}
-				cancel()
-			}
-			delivered, _ := b.store.DeliverResultIfRunning(t.ID, t.RunGen, store.StatusFailed, "task timed out in Antigravity")
-			if delivered && b.guard != nil {
-				b.guard.InvalidateTaskCache(t.ID)
+				if t.AgyConversationID != "" {
+					cCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+					if err := b.CancelConversation(cCtx, t.AgyConversationID); err != nil {
+						b.EnqueueCancel(t.AgyConversationID)
+					}
+					cancel()
+				}
 			}
 			b.mu.Lock()
 			delete(b.idleSeen, t.ID)

@@ -51,6 +51,8 @@ CREATE TABLE IF NOT EXISTS tasks (
 	to_role TEXT NOT NULL,
 	kind TEXT NOT NULL,
 	status TEXT NOT NULL,
+	priority INTEGER NOT NULL DEFAULT 1,
+	deadline_at TEXT NOT NULL DEFAULT '',
 	prompt TEXT NOT NULL,
 	params_json TEXT NOT NULL DEFAULT '{}',
 	project_key TEXT NOT NULL DEFAULT '',
@@ -199,7 +201,20 @@ CREATE INDEX IF NOT EXISTS idx_audit_created ON audit_log(created_at);
 		if err := ensureColumn(db, "tasks", "run_gen", "run_gen INTEGER NOT NULL DEFAULT 0"); err != nil {
 			return fmt.Errorf("migrate tasks.run_gen: %w", err)
 		}
-		if _, err := db.Exec(`PRAGMA user_version = 4`); err != nil {
+	}
+	if schemaVer < 5 {
+		for _, col := range []struct{ name, def string }{
+			{"priority", "priority INTEGER NOT NULL DEFAULT 1"},
+			{"deadline_at", "deadline_at TEXT NOT NULL DEFAULT ''"},
+		} {
+			if err := ensureColumn(db, "tasks", col.name, col.def); err != nil {
+				return fmt.Errorf("migrate tasks.%s: %w", col.name, err)
+			}
+		}
+		if _, err := db.Exec(`CREATE INDEX IF NOT EXISTS idx_tasks_priority ON tasks(to_role, status, priority DESC, deadline_at ASC, created_at ASC)`); err != nil {
+			return fmt.Errorf("create idx_tasks_priority: %w", err)
+		}
+		if _, err := db.Exec(`PRAGMA user_version = 5`); err != nil {
 			return fmt.Errorf("set schema version: %w", err)
 		}
 	}

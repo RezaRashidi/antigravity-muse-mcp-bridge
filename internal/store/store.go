@@ -22,8 +22,10 @@ var (
 	ErrHumanApprovalLocked = errorsNew("requires_human_approval: only admin can approve or deny")
 	ErrInvalidTransition   = errorsNew("invalid task status transition")
 	ErrQuotaExceeded       = errorsNew("artifact disk quota exceeded")
-	ErrTooManyUploads      = errorsNew("too many concurrent active upload sessions")
-	ErrIdempotencyConflict = errorsNew("idempotency_key reused with different task payload")
+	ErrTooManyUploads       = errorsNew("too many concurrent active upload sessions")
+	ErrIdempotencyConflict  = errorsNew("idempotency_key reused with different task payload")
+	ErrQueueFull            = errorsNew("task queue depth limit exceeded")
+	ErrMessageLimitExceeded = errorsNew("task message count or byte limit exceeded")
 )
 
 type auditEvent struct {

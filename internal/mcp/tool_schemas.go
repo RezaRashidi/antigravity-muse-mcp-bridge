@@ -67,6 +67,8 @@ func (s *Server) toolsForRole(role string) []toolDef {
 		"kind":            kindProp,
 		"prompt":          map[string]any{"type": "string", "description": "Clear task instructions"},
 		"params":          map[string]any{"type": "object", "description": paramsDesc},
+		"priority":        map[string]any{"type": "string", "enum": []string{"low", "normal", "high", "urgent"}, "description": "Optional queue priority (default normal)"},
+		"deadline_at":     map[string]any{"type": "string", "description": "Optional RFC3339 deadline for urgent ordering"},
 		"project_key":     map[string]any{"type": "string", "description": "Optional allowlisted project key"},
 		"git_branch":      map[string]any{"type": "string", "description": "Optional git branch name"},
 		"model":           map[string]any{"type": "string", "description": modelDesc},
@@ -96,11 +98,15 @@ func (s *Server) toolsForRole(role string) []toolDef {
 		},
 		{
 			Name:        "get_task",
-			Description: "Fetch task status, messages, and signed artifact URLs by task_id.",
+			Description: "Fetch task status, paginated messages, and signed artifact URLs by task_id.",
 			InputSchema: map[string]any{
-				"type":       "object",
-				"required":   []string{"task_id"},
-				"properties": map[string]any{"task_id": map[string]any{"type": "string"}},
+				"type":     "object",
+				"required": []string{"task_id"},
+				"properties": map[string]any{
+					"task_id":          map[string]any{"type": "string"},
+					"message_limit":    map[string]any{"type": "integer", "description": "Max messages to return (1..200, default 50)"},
+					"message_after_id": map[string]any{"type": "integer", "description": "Return messages with id > message_after_id"},
+				},
 			},
 		},
 		{
@@ -117,15 +123,27 @@ func (s *Server) toolsForRole(role string) []toolDef {
 		},
 		{
 			Name:        "list_tasks",
-			Description: "List tasks filtered by status, direction, or kind.",
+			Description: "List or search tasks filtered by status, direction, kind, or text query q.",
 			InputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
 					"direction":      map[string]any{"type": "string", "enum": []string{"inbox", "outbox", "all"}},
 					"status":         map[string]any{"type": "string", "enum": []string{"queued", "running", "needs_input", "done", "failed", "canceled"}},
 					"kind":           map[string]any{"type": "string"},
+					"q":              map[string]any{"type": "string", "description": "Optional substring search across prompt, summary, and kind (max 120 chars)"},
 					"limit":          map[string]any{"type": "integer"},
 					"include_prompt": map[string]any{"type": "boolean", "description": "Set true to return full task payloads instead of compact summaries"},
+				},
+			},
+		},
+		{
+			Name:        "list_topics",
+			Description: "List only titles and statuses of open tasks (queued, running, needs_input) without chat text so peers can coordinate.",
+			InputSchema: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"direction": map[string]any{"type": "string", "enum": []string{"inbox", "outbox", "all"}},
+					"limit":     map[string]any{"type": "integer"},
 				},
 			},
 		},
@@ -178,6 +196,7 @@ func (s *Server) toolsForRole(role string) []toolDef {
 					"status":       map[string]any{"type": "string", "enum": []string{"done", "failed"}},
 					"summary":      map[string]any{"type": "string"},
 					"artifact_ids": map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": artHint},
+					"no_artifact":  map[string]any{"type": "boolean", "description": "Required true to mark a media task done without artifact_ids"},
 					"git_branch":   map[string]any{"type": "string"},
 					"metadata":     map[string]any{"type": "object"},
 				},

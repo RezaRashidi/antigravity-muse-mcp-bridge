@@ -33,9 +33,9 @@ func computeIdempHash(in CreateTaskInput, paramsStr string) string {
 	arts := nonNilSlice(in.ArtifactIDs)
 	artJSON, _ := json.Marshal(arts)
 	_, _ = h.Write([]byte(
-		in.ToRole + "\x00" + in.Kind + "\x00" + in.ProjectKey + "\x00" +
-			in.GitBranch + "\x00" + in.Model + "\x00" + in.ParentTaskID + "\x00" +
-			in.Prompt + "\x00" + canonParams + "\x00" + string(artJSON),
+		fmt.Sprintf("%s\x00%s\x00%d\x00%s\x00%s\x00%s\x00%s\x00%s\x00%s\x00%s\x00%s",
+			in.ToRole, in.Kind, in.Priority, in.DeadlineAt, in.ProjectKey,
+			in.GitBranch, in.Model, in.ParentTaskID, in.Prompt, canonParams, string(artJSON)),
 	))
 	return hex.EncodeToString(h.Sum(nil))
 }
@@ -97,6 +97,22 @@ func (s *Store) CreateTask(in CreateTaskInput) (*Task, bool, error) {
 		}
 	}
 
+	maxQueued := in.MaxQueued
+	if maxQueued <= 0 {
+		maxQueued = 200
+	}
+	var queuedCount int
+	if err := tx.QueryRow(`SELECT COUNT(*) FROM tasks WHERE to_role=? AND status=?`, in.ToRole, StatusQueued).Scan(&queuedCount); err != nil {
+		return nil, false, err
+	}
+	if queuedCount >= maxQueued {
+		return nil, false, fmt.Errorf("%w (max %d queued tasks for %s)", ErrQueueFull, maxQueued, in.ToRole)
+	}
+
+	prio := in.Priority
+	if prio < PriorityLow || prio > PriorityUrgent {
+		prio = PriorityNormal
+	}
 	id := "tsk_" + config.RandomHex(10)
 	if rootID == "" {
 		rootID = id
@@ -108,11 +124,11 @@ func (s *Store) CreateTask(in CreateTaskInput) (*Task, bool, error) {
 	_, err = tx.Exec(`
 INSERT INTO tasks (
 	id, parent_task_id, root_task_id, hop_count, idempotency_key, idemp_hash,
-	from_role, to_role, kind, status, prompt, params_json,
+	from_role, to_role, kind, status, priority, deadline_at, prompt, params_json,
 	project_key, git_branch, model, artifact_ids_json, created_at, updated_at
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		id, in.ParentTaskID, rootID, hopCount, in.IdempotencyKey, idempHash,
-		in.FromRole, in.ToRole, in.Kind, StatusQueued, in.Prompt, paramsStr,
+		in.FromRole, in.ToRole, in.Kind, StatusQueued, prio, in.DeadlineAt, in.Prompt, paramsStr,
 		in.ProjectKey, in.GitBranch, in.Model, string(artJSON), now, now,
 	)
 	if err != nil {
@@ -135,6 +151,8 @@ INSERT INTO tasks (
 		ToRole:         in.ToRole,
 		Kind:           in.Kind,
 		Status:         StatusQueued,
+		Priority:       prio,
+		DeadlineAt:     in.DeadlineAt,
 		Prompt:         in.Prompt,
 		Params:         paramsRaw,
 		ProjectKey:     in.ProjectKey,
@@ -275,7 +293,7 @@ func (s *Store) claimQueuedInternal(toRole, workerID string, leaseSec int, exclu
 			args = append(args, eid)
 		}
 	}
-	query += ` ORDER BY created_at ASC LIMIT 1`
+	query += ` ORDER BY priority DESC, CASE WHEN deadline_at='' THEN 1 ELSE 0 END, deadline_at ASC, created_at ASC LIMIT 1`
 
 	var id string
 	err = tx.QueryRow(query, args...).Scan(&id)
@@ -287,7 +305,7 @@ func (s *Store) claimQueuedInternal(toRole, workerID string, leaseSec int, exclu
 		return nil, err
 	}
 	exp := nowTime.Add(time.Duration(leaseSec) * time.Second).Unix()
-	res, err := tx.Exec(`UPDATE tasks SET status=?, claimed_by=?, lease_expires_at=?, run_gen=run_gen+1, started_at=?, updated_at=? WHERE id=? AND status=?`,
+	res, err := tx.Exec(`UPDATE tasks SET status=?, claimed_by=?, lease_expires_at=?, agy_conversation_id='', run_gen=run_gen+1, started_at=?, updated_at=? WHERE id=? AND status=?`,
 		StatusRunning, workerID, exp, now, now, id, StatusQueued)
 	if err != nil {
 		return nil, err

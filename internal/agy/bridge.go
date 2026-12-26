@@ -218,15 +218,19 @@ func (b *Bridge) UpdateConfig(cfg *config.Config) {
 	newDMStamp := statFileStamp(cfg.DaemonCAFile)
 	b.mu.Lock()
 	caChanged := newLSStamp != b.lsCAStamp || newDMStamp != b.dmCAStamp
-	if caChanged {
-		b.lsCAStamp = newLSStamp
-		b.dmCAStamp = newDMStamp
-	}
 	b.mu.Unlock()
 	if !caChanged {
 		return
 	}
 	lsClient, lsErr, dmClient, dmErr := buildHTTPClients(cfg)
+	b.mu.Lock()
+	if lsErr == nil {
+		b.lsCAStamp = newLSStamp
+	}
+	if dmErr == nil {
+		b.dmCAStamp = newDMStamp
+	}
+	b.mu.Unlock()
 	oldLS := b.lsClientPtr.Swap(lsClient)
 	oldDM := b.dmClientPtr.Swap(dmClient)
 	b.lsErrPtr.Store(&lsErr)
@@ -303,10 +307,18 @@ func (b *Bridge) DiscoverLS(ctx context.Context) (LSEndpoint, error) {
 		if json.Unmarshal(raw, &doc) != nil || doc.CSRFToken == "" {
 			continue
 		}
-		for _, pair := range []struct {
+		pairs := []struct {
 			scheme string
 			port   int
-		}{{"https", doc.HTTPSPort}, {"http", doc.HTTPPort}} {
+		}{{"https", doc.HTTPSPort}}
+		// Fail closed: never downgrade to plaintext HTTP when language_server_ca_file is configured.
+		if strings.TrimSpace(b.cfgNow().LanguageServerCAFile) == "" {
+			pairs = append(pairs, struct {
+				scheme string
+				port   int
+			}{"http", doc.HTTPPort})
+		}
+		for _, pair := range pairs {
 			if pair.port <= 0 || pair.port > 65535 {
 				continue
 			}
@@ -326,8 +338,12 @@ func (b *Bridge) DiscoverLS(ctx context.Context) (LSEndpoint, error) {
 func (b *Bridge) pingLS(ctx context.Context, ep LSEndpoint) bool {
 	pCtx, cancel := context.WithTimeout(ctx, 1*time.Second)
 	defer cancel()
-	_, err := b.callLS(pCtx, ep, "/product.v1.ConversationService/ListConversations", map[string]any{"pageSize": 1})
-	return err == nil
+	out, err := b.callLS(pCtx, ep, "/product.v1.ConversationService/ListConversations", map[string]any{"pageSize": 1})
+	if err != nil || len(out) == 0 {
+		return false
+	}
+	var obj map[string]json.RawMessage
+	return json.Unmarshal(out, &obj) == nil && obj != nil
 }
 
 func isLoopbackURL(raw string) bool {

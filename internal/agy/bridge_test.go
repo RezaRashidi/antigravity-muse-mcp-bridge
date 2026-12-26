@@ -204,6 +204,9 @@ func TestSecurityHardeningHelpers(t *testing.T) {
 			t.Fatalf("expected bad branch %q rejected, got %q", bad, got)
 		}
 	}
+	if got := SanitizeGitBranch("main"); got != "" {
+		t.Fatalf("expected protected branch main to be rejected, got %q", got)
+	}
 	if got := SanitizeGitBranch("muse/tsk_123"); got != "muse/tsk_123" {
 		t.Fatalf("expected valid branch preserved, got %q", got)
 	}

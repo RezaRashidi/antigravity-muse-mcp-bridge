@@ -39,6 +39,7 @@ type Principal struct {
 	Role         string
 	Label        string
 	ScopedTaskID string
+	ScopedRunGen int
 }
 
 type hashedToken struct {

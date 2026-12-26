@@ -110,5 +110,6 @@ func (g *Guard) verifyTaskToken(raw string) (Principal, bool, bool) {
 		Role:         config.RoleAntigravity,
 		Label:        "ephemeral-task",
 		ScopedTaskID: taskID,
+		ScopedRunGen: runGen,
 	}, true, true
 }
