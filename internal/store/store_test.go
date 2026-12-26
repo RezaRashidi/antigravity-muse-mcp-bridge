@@ -3,6 +3,7 @@ package store
 import (
 	"path/filepath"
 	"testing"
+	"time"
 
 	"agy-muse-mcp/internal/config"
 )
@@ -112,7 +113,7 @@ func TestClaimExcludingAndAsyncAuditFlush(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	tUrg, _, err := st.CreateTask(CreateTaskInput{FromRole: config.RoleMuse, ToRole: config.RoleMuse, Kind: "research", Priority: PriorityUrgent, DeadlineAt: "2026-12-26T12:00:00Z", Prompt: "urgent odirect task"})
+	tUrg, _, err := st.CreateTask(CreateTaskInput{FromRole: config.RoleMuse, ToRole: config.RoleMuse, Kind: "research", Priority: PriorityUrgent, DeadlineAt: time.Now().UTC().Add(time.Hour).Format(time.RFC3339), Prompt: "urgent odirect task"})
 	if err != nil {
 		t.Fatal(err)
 	}
