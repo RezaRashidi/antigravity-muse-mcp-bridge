@@ -332,3 +332,113 @@ func TestNotificationOutboxInvariants(t *testing.T) {
 		t.Fatal("expected HasWaiter=false after unsub")
 	}
 }
+
+func TestTaskAutoArchiveAndFilters(t *testing.T) {
+	st, err := Open(filepath.Join(t.TempDir(), "state.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	// Create tasks covering done, failed, canceled, and needs_input.
+	tkDone, _, err := st.CreateTask(CreateTaskInput{FromRole: config.RoleMuse, ToRole: config.RoleAntigravity, Kind: "general", Prompt: "done task"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.ClaimNextQueuedTask(config.RoleAntigravity, "agy-1", 180); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := st.DeliverResultFenced(tkDone.ID, config.RoleAntigravity, 0, StatusDone, "finished", nil, true, "", nil); err != nil {
+		t.Fatal(err)
+	}
+
+	// Reading by worker (to_role) must NOT archive.
+	st.MarkResultFetchedWithArchive(tkDone.ID, config.RoleAntigravity, true)
+	if got, _ := st.GetTask(tkDone.ID); got.ArchivedAt != "" {
+		t.Fatalf("worker read must not archive task, got archived_at=%q", got.ArchivedAt)
+	}
+
+	// Reading by sender with autoArchive=false must NOT archive.
+	st.MarkResultFetchedWithArchive(tkDone.ID, config.RoleMuse, false)
+	if got, _ := st.GetTask(tkDone.ID); got.ArchivedAt != "" {
+		t.Fatalf("autoArchive=false must not archive task, got archived_at=%q", got.ArchivedAt)
+	}
+
+	// Reading by sender with autoArchive=true archives done task even if result_fetched_at was already set.
+	st.MarkResultFetchedWithArchive(tkDone.ID, config.RoleMuse, true)
+	if got, _ := st.GetTask(tkDone.ID); got.ArchivedAt == "" {
+		t.Fatal("sender read with autoArchive=true must archive done task")
+	}
+
+	// needs_input must NEVER be archived when read by sender.
+	tkInput, _, err := st.CreateTask(CreateTaskInput{FromRole: config.RoleMuse, ToRole: config.RoleAntigravity, Kind: "general", Prompt: "needs input"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.ClaimNextQueuedTask(config.RoleAntigravity, "agy-1", 180); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.RequestInput(tkInput.ID, config.RoleAntigravity, "which branch?", false); err != nil {
+		t.Fatal(err)
+	}
+	st.MarkResultFetchedWithArchive(tkInput.ID, config.RoleMuse, true)
+	if got, _ := st.GetTask(tkInput.ID); got.ArchivedAt != "" {
+		t.Fatalf("needs_input must not be archived on read, got archived_at=%q", got.ArchivedAt)
+	}
+
+	// Time-based auto-archive via ArchiveExpiredTasks archives old failed/canceled tasks only.
+	tkOldFail, _, _ := st.CreateTask(CreateTaskInput{FromRole: config.RoleMuse, ToRole: config.RoleAntigravity, Kind: "general", Prompt: "old fail"})
+	_, _ = st.DeliverResult(tkOldFail.ID, config.RoleAdmin, StatusFailed, "boom", nil, "", nil)
+	oldTS := time.Now().UTC().Add(-48 * time.Hour).Format(time.RFC3339)
+	if _, err := st.wdb.Exec(`UPDATE tasks SET updated_at=? WHERE id=?`, oldTS, tkOldFail.ID); err != nil {
+		t.Fatal(err)
+	}
+	tkRecentCancel, _, _ := st.CreateTask(CreateTaskInput{FromRole: config.RoleMuse, ToRole: config.RoleAntigravity, Kind: "general", Prompt: "recent cancel"})
+	_, _ = st.CancelTask(tkRecentCancel.ID, "not needed")
+	if _, err := st.wdb.Exec(`UPDATE tasks SET updated_at=? WHERE id=?`, time.Now().UTC().Add(-1*time.Hour).Format(time.RFC3339), tkRecentCancel.ID); err != nil {
+		t.Fatal(err)
+	}
+
+	if n, err := st.ArchiveExpiredTasks(0); err != nil || n != 0 {
+		t.Fatalf("ArchiveExpiredTasks(0) must be no-op, got n=%d err=%v", n, err)
+	}
+	n, err := st.ArchiveExpiredTasks(24)
+	if err != nil || n != 1 {
+		t.Fatalf("expected 1 expired task archived, got n=%d err=%v", n, err)
+	}
+	if got, _ := st.GetTask(tkOldFail.ID); got.ArchivedAt == "" {
+		t.Fatal("old failed task should be archived")
+	}
+	if got, _ := st.GetTask(tkRecentCancel.ID); got.ArchivedAt != "" {
+		t.Fatal("recent canceled task should not be archived yet")
+	}
+
+	// Default list queries exclude archived tasks; includeArchived=true shows all 4.
+	sumDefault, err := st.ListTasksSummaryFilteredWithArchived(config.RoleMuse, "all", "", "", "", 25, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, s := range sumDefault {
+		if s.ID == tkDone.ID || s.ID == tkOldFail.ID {
+			t.Fatalf("default ListTasksSummary must exclude archived task %s", s.ID)
+		}
+	}
+	sumAll, err := st.ListTasksSummaryFilteredWithArchived(config.RoleMuse, "all", "", "", "", 25, true)
+	if err != nil || len(sumAll) != 4 {
+		t.Fatalf("expected 4 tasks with includeArchived=true, got %d err=%v", len(sumAll), err)
+	}
+	fullAll, err := st.ListTasksFilteredWithArchived(config.RoleMuse, "all", "", "", "", 25, true)
+	if err != nil || len(fullAll) != 4 {
+		t.Fatalf("expected 4 full tasks with includeArchived=true, got %d err=%v", len(fullAll), err)
+	}
+
+	// ListTopics default returns only open unarchived tasks; includeArchived=true returns all.
+	openTopics, err := st.ListTopics(config.RoleMuse, "all", false, 25)
+	if err != nil || len(openTopics) != 1 || openTopics[0].ID != tkInput.ID {
+		t.Fatalf("expected only needs_input topic when includeArchived=false, got %+v err=%v", openTopics, err)
+	}
+	allTopics, err := st.ListTopics(config.RoleMuse, "all", true, 25)
+	if err != nil || len(allTopics) != 4 {
+		t.Fatalf("expected 4 topics when includeArchived=true, got %d err=%v", len(allTopics), err)
+	}
+}

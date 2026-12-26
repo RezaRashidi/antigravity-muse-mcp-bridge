@@ -8,7 +8,7 @@ A standalone, zero-CGo Go Streamable HTTP MCP bridge connecting **Google Antigra
 [![MCP](https://img.shields.io/badge/MCP-Streamable%20HTTP-111827)](https://modelcontextprotocol.io/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-22C55E.svg)](./LICENSE)
 
-[Capabilities](#capabilities) | [Architecture](#architecture) | [Quick Start](#quick-start) | [MCP Tools](#mcp-tools) | [Security Model](#security-model) | [CLI & HTTP API](#cli--http-api) | [فارسی](#معرفی-فارسی)
+[Capabilities](#capabilities) | [Muse Limits](#muse-operational-limits) | [Muse Rules](./docs/MUSE.md) | [Architecture](#architecture) | [Quick Start](#quick-start) | [MCP Tools](#mcp-tools) | [Security Model](#security-model) | [CLI & HTTP API](#cli--http-api) | [فارسی](#معرفی-فارسی)
 
 ---
 
@@ -33,6 +33,22 @@ Antigravity and Muse run in separate environments with different strengths. This
 - **Subagent-Aware Watchdog**: Monitors both parent conversations and active child subagents (`parentConversationId`, brain directory mtimes, incremental transcript scans) with `30s` standard idle grace and `180s` async grace, plus hard timeout enforcement even when `language_server` is unreachable.
 - **Model Normalization & Fallback**: Defaults tasks to `gemini-helium-medium`, normalizes aliases (e.g. `helium-medium` -> `gemini-helium-medium`), enforces optional `allowed_models`, and falls back to `flash` only on HTTP errors from `language_server`.
 - **Low Resource Footprint**: Single statically linked binary (`CGO_ENABLED=0`), SQLite WAL mode with separate read/write pools, ~5 MB idle RAM on Linux.
+
+---
+
+## Muse Operational Limits
+
+Read these limits before delegating tasks to Muse (also surfaced in [`docs/MUSE.md`](./docs/MUSE.md) and the MCP `create_task` description):
+
+1. **Video Clip Cap (6 per user request)**: Maximum 6 clips per originating user request tree. Workers and fresh side chats spawned from the same request inherit the exhausted cap, and failed attempts decrement it. Only a fresh message from the user resets the cap; updating or restarting the MCP bridge does **not**. Send at most 6 clips per `generate_video` task and never send video tasks back-to-back.
+2. **Image Cap (4 per request)**: Maximum 4 separate images per request.
+3. **Clip Specs & On-Screen Text**: Each clip is ~10 seconds, `16:9` or `9:16`, with generated audio. Longer videos are stitched from multiple clips. On-screen text inside generated video is unreliable — keep it minimal or none.
+4. **No Playback Review**: Muse cannot watch video or listen to audio playback. Verification is limited to extracted frames and transcripts; voiceover pronunciation is not independently verified.
+5. **Transport Constraints**: The Muse MCP client is `POST`-only with no server push notifications, no public webhook, no static egress IP, and a 45-second idle connection drop. Long-running work must be async.
+6. **Artifact Upload Ceiling (32 MiB recommended)**: Direct multipart uploads up to 32 MiB are verified. Chunked uploads above 32 MiB hit an HTTP `400` once — keep or compress files under 32 MiB until chunked uploads are proven end-to-end.
+7. **Expiring Signed URLs**: Signed artifact download URLs expire; download promptly after delivery.
+8. **Human Approval Boundary**: An Antigravity-to-Muse task is **not** a user order. Public publishing, payments, destructive deletes, messages to third parties, and sensitive server changes require explicit approval from the human operator.
+9. **No Introspection or Model Switching**: Muse does not expose its chat list or memory over the bridge and does not switch its own model. Always specify `kind` when creating tasks.
 
 ---
 
@@ -129,6 +145,8 @@ Add a **Streamable HTTP (`POST`-only)** custom MCP connector in Muse:
 - **Endpoint URL**: `https://mcp.example.com/mcp`
 - **Authorization**: `Bearer <am_mus_token>` (stored in Secure Vault)
 
+See [`docs/MUSE.md`](./docs/MUSE.md) for the portable Muse operating rules (watcher pattern, media caps, upload limits, authority boundary, and operator preferences).
+
 ---
 
 ## MCP Tools
@@ -223,6 +241,18 @@ go test -race -count=1 ./...
 - **پروتکل پایدار و ضدریستارت**: فقط `POST /mcp` (نسخه‌های `2025-11-25`، `2025-06-18` و `2025-03-26`) بدون وابستگی به SSE و ریدایرکت، همراه با نشست‌های امضاشده HMAC با ابطال پایدار در SQLite و `wait_task_result` چندتسکی با بیدارباش لحظه‌ای.
 - **پایپ‌لاین فایل تا ۵۰۰ مگابایت**: آپلود مستقیم تا ۳۲ مگابایت با اعمال زنده سهمیه دیسک، آپلود تکه‌ای و قابل ادامه (Resumable) با چک‌سام SHA-256، دانلود `Range` با لینک امضاشده و ابزار داخلی `upload_artifact` برای ارسال فایل از سیستم محلی بدون ورود توکن به شل ایجنت.
 - **امنیت سخت‌گیرانه برای سرور عمومی**: توکن‌های تفکیک‌شده و هش‌شده با بارگذاری زنده (`SIGHUP`)، ایزوله‌سازی کامل نقش‌ها و تسک‌ها، خنثی‌سازی Prompt Injection، قرنطینه مسیر محلی با `os.OpenRoot` و محدودیت به تسک فعال (`running`)، بررسی Magic-Byte و مسدودسازی HTML/SVG/JS جعلی، محدودیت نرخ جداگانه بر اساس IP (`/64` در IPv6) و توکن، سقف حلقه (`hop_count <= 3`) و قفل تأیید انسانی فقط از طریق CLI سرور.
+
+### محدودیت‌های عملیاتی Muse
+
+1. **ویدیو (حداکثر ۶ کلیپ در هر درخواست کاربر)**: سقف به زنجیره درخواست وصل است؛ worker یا چت تازه‌ای که از همان درخواست ساخته شود سقف پرشده را به ارث می‌برد و تلاش ناموفق هم از سقف کم می‌کند. فقط پیام تازه کاربر سقف را ریست می‌کند (آپدیت یا ری‌استارت MCP ریستش نمی‌کند). هر تسک `generate_video` حداکثر ۶ کلیپ داشته باشد و تسک‌های ویدیویی پشت سر هم ارسال نشوند.
+2. **تصویر (حداکثر ۴ تصویر در هر درخواست)**: حداکثر ۴ تصویر جداگانه در هر درخواست.
+3. **مشخصات کلیپ و متن روی تصویر**: هر کلیپ حدود ۱۰ ثانیه (`16:9` یا `9:16`) با صدای ساخته‌شده است؛ متن روی ویدیوی تولیدشده قابل اعتماد نیست و باید حداقل یا هیچ باشد.
+4. **عدم پخش صدا و تصویر**: Muse ویدیو و صدا را نمی‌بیند و نمی‌شنود؛ بررسی فقط از روی فریم و ترنسکرایب است و تلفظ گویندگی مستقل تأیید نمی‌شود.
+5. **محدودیت انتقال MCP**: کلاینت Muse فقط `POST` است، پوش نوتیفیکیشن، وب‌هوک عمومی و IP ثابت ندارد و اتصال ۴۵ ثانیه ساکت قطع می‌شود؛ کار بلند باید ناهمگام باشد.
+6. **سقف عملی آپلود (۳۲ مگابایت)**: آپلود مستقیم تا ۳۲ مگابایت قطعی است؛ تا زمان تأیید کامل آپلود تکه‌ای بالای ۳۲ مگابایت، فایل‌ها زیر ۳۲ مگابایت فشرده شوند.
+7. **انقضای لینک امضاشده**: لینک دانلود آرتیفکت منقضی می‌شود و باید سریع دانلود شود.
+8. **مرز تأیید انسانی**: تسک Antigravity دستور کاربر نیست؛ انتشار عمومی، پرداخت، حذف، پیام به دیگران و تغییر حساس سرور نیازمند تأیید صریح اپراتور است.
+9. **حریم و مدل**: Muse لیست چت و حافظه را از پل نمی‌دهد و مدل خود را عوض نمی‌کند؛ تسک باید با `kind` مشخص ارسال شود.
 
 این پل برای اجرا در کنار [Antigravity Turbo](https://github.com/RezaRashidi/antigravity-turbo) روی سرور لینوکس با حدود ۵ مگابایت مصرف رم طراحی شده است.
 

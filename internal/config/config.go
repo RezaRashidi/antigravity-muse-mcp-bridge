@@ -81,7 +81,18 @@ type Config struct {
 	AntigravityHome            string                   `json:"antigravity_home"`
 	AllowedUploadDirs          []string                 `json:"allowed_upload_dirs,omitempty"`
 	AutoArchiveDone            bool                     `json:"auto_archive_done"`
+	AutoArchiveAfterHours      *int                     `json:"auto_archive_after_hours,omitempty"`
 	NotifyModel                string                   `json:"notify_model,omitempty"`
+}
+
+func intPtr(v int) *int { return &v }
+
+// EffectiveAutoArchiveHours returns the configured task auto-archive timeout in hours (0 disables time-based archiving).
+func (c *Config) EffectiveAutoArchiveHours() int {
+	if c == nil || c.AutoArchiveAfterHours == nil || *c.AutoArchiveAfterHours <= 0 {
+		return 0
+	}
+	return *c.AutoArchiveAfterHours
 }
 
 // DefaultConfig returns secure defaults for local/VPS deployment.
@@ -107,6 +118,7 @@ func DefaultConfig() Config {
 		DaemonCAFile:          "/root/.config/antigravity/local_ca_bundle.pem",
 		AntigravityHome:       "/root/.gemini/antigravity",
 		AutoArchiveDone:       true,
+		AutoArchiveAfterHours: intPtr(24),
 	}
 }
 
@@ -240,6 +252,11 @@ func (c *Config) ApplyDefaults() {
 	}
 	if strings.TrimSpace(c.AntigravityHome) == "" {
 		c.AntigravityHome = def.AntigravityHome
+	}
+	if c.AutoArchiveAfterHours == nil {
+		c.AutoArchiveAfterHours = intPtr(24)
+	} else if *c.AutoArchiveAfterHours < 0 {
+		c.AutoArchiveAfterHours = intPtr(0)
 	}
 }
 

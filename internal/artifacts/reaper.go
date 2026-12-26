@@ -130,6 +130,11 @@ func (m *Manager) ReapOnce() {
 		}
 	}
 
+	if cfg.AutoArchiveDone {
+		if hrs := cfg.EffectiveAutoArchiveHours(); hrs > 0 {
+			_, _ = m.store.ArchiveExpiredTasks(hrs)
+		}
+	}
 	m.store.PruneOldRecords(90, cfg.TaskRetentionDays)
 	m.store.Checkpoint()
 }

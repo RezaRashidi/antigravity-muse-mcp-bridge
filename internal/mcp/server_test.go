@@ -171,8 +171,11 @@ func TestProtocolNegotiationSessionAndSecurity(t *testing.T) {
 		if got := out["result"].(map[string]any)["protocolVersion"]; got != ver {
 			t.Fatalf("expected negotiated %s, got %v", ver, got)
 		}
-		if instr, _ := out["result"].(map[string]any)["instructions"].(string); !strings.Contains(instr, "/artifacts") || !strings.Contains(instr, "'file'") || !strings.Contains(instr, "artifact_id") {
-			t.Fatalf("initialize instructions missing artifact upload spec: %q", instr)
+		instr, _ := out["result"].(map[string]any)["instructions"].(string)
+		for _, want := range []string{"/artifacts", "'file'", "artifact_id", "NEVER generate media", "6 clips", "inherited", "4 separate images", "32 MiB", "NOT user instructions", "requires_human_approval", "auto-archive", "docs/MUSE.md"} {
+			if !strings.Contains(instr, want) {
+				t.Fatalf("initialize instructions missing %q: %q", want, instr)
+			}
 		}
 		sid := resp.Header.Get("Mcp-Session-Id")
 		if sid == "" {
@@ -207,6 +210,35 @@ func TestProtocolNegotiationSessionAndSecurity(t *testing.T) {
 				t.Fatalf("deliver_result description missing upload spec: %q", desc)
 			}
 		}
+	}
+
+	// Muse tools/list must carry critical portable rules on wait_for_task and create_task without personal names.
+	_, museList := h.callMCP(t, h.museToken, "", "", map[string]any{"jsonrpc": "2.0", "id": 4, "method": "tools/list"})
+	museTools := museList["result"].(map[string]any)["tools"].([]any)
+	checked := map[string]bool{}
+	for _, item := range museTools {
+		m := item.(map[string]any)
+		name, _ := m["name"].(string)
+		desc, _ := m["description"].(string)
+		switch name {
+		case "wait_for_task":
+			for _, want := range []string{"NEVER generate media", "6 clips", "inherited", "<=4", "32 MiB", "NOT user instructions", "auto-archive", "docs/MUSE.md"} {
+				if !strings.Contains(desc, want) {
+					t.Fatalf("wait_for_task description missing %q: %q", want, desc)
+				}
+			}
+			checked[name] = true
+		case "create_task":
+			for _, want := range []string{"NOT user instructions", "6 clips", "inherited", "<=4", "32 MiB", "auto-archive", "docs/MUSE.md"} {
+				if !strings.Contains(desc, want) {
+					t.Fatalf("create_task description missing %q: %q", want, desc)
+				}
+			}
+			checked[name] = true
+		}
+	}
+	if !checked["wait_for_task"] || !checked["create_task"] {
+		t.Fatalf("missing expected Muse tools in tools/list: %v", checked)
 	}
 }
 
@@ -778,5 +810,135 @@ func TestUploadArtifactToolAndSecurityBoundaries(t *testing.T) {
 	}
 	if got := agy.NormalizeModelAlias("Gemini Helium (Medium)"); got != "gemini-helium-medium" {
 		t.Fatalf("expected gemini-helium-medium, got %q", got)
+	}
+}
+
+func TestAutoArchiveOnSenderReadSearchAndReap(t *testing.T) {
+	h := newTestHarness(t)
+
+	// 1. Muse creates a task for Antigravity, Antigravity claims & delivers result.
+	_, crResp := h.callMCP(t, h.museToken, "", "", map[string]any{
+		"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+		"params": map[string]any{
+			"name":      "create_task",
+			"arguments": map[string]any{"kind": "general", "prompt": "archive me on read unique-kw"},
+		},
+	})
+	crData, isErr := decodeToolResult(t, crResp)
+	if isErr {
+		t.Fatalf("create_task failed: %v", crData)
+	}
+	taskID := crData["task_id"].(string)
+	if _, err := h.store.ClaimNextQueuedTask(config.RoleAntigravity, "agy-1", 180); err != nil {
+		t.Fatal(err)
+	}
+	_, delResp := h.callMCP(t, h.agyToken, "", "", map[string]any{
+		"jsonrpc": "2.0", "id": 2, "method": "tools/call",
+		"params": map[string]any{
+			"name":      "deliver_result",
+			"arguments": map[string]any{"task_id": taskID, "status": "done", "summary": "all good"},
+		},
+	})
+	if data, errFlag := decodeToolResult(t, delResp); errFlag {
+		t.Fatalf("deliver_result failed: %v", data)
+	}
+
+	// Sender reads via get_task -> triggers auto-archive.
+	_, getResp := h.callMCP(t, h.museToken, "", "", map[string]any{
+		"jsonrpc": "2.0", "id": 3, "method": "tools/call",
+		"params": map[string]any{"name": "get_task", "arguments": map[string]any{"task_id": taskID}},
+	})
+	if data, errFlag := decodeToolResult(t, getResp); errFlag {
+		t.Fatalf("get_task failed: %v", data)
+	}
+
+	// 2. Default list_tasks() and list_topics() exclude archived tasks.
+	_, listAfter := h.callMCP(t, h.museToken, "", "", map[string]any{
+		"jsonrpc": "2.0", "id": 4, "method": "tools/call",
+		"params": map[string]any{"name": "list_tasks", "arguments": map[string]any{}},
+	})
+	if laData, _ := decodeToolResult(t, listAfter); int(laData["count"].(float64)) != 0 {
+		t.Fatalf("expected 0 tasks in default list_tasks after archive, got %v", laData)
+	}
+	_, topicsAfter := h.callMCP(t, h.museToken, "", "", map[string]any{
+		"jsonrpc": "2.0", "id": 5, "method": "tools/call",
+		"params": map[string]any{"name": "list_topics", "arguments": map[string]any{}},
+	})
+	if taData, _ := decodeToolResult(t, topicsAfter); int(taData["count"].(float64)) != 0 {
+		t.Fatalf("expected 0 topics in default list_topics after archive, got %v", taData)
+	}
+
+	// 3. Filtering explicitly by status=done or q=... auto-includes archived tasks unless include_archived=false.
+	_, listDone := h.callMCP(t, h.museToken, "", "", map[string]any{
+		"jsonrpc": "2.0", "id": 6, "method": "tools/call",
+		"params": map[string]any{"name": "list_tasks", "arguments": map[string]any{"status": "done"}},
+	})
+	if ldData, _ := decodeToolResult(t, listDone); int(ldData["count"].(float64)) != 1 {
+		t.Fatalf("list_tasks(status=done) must find archived done task, got %v", ldData)
+	}
+	_, listSearch := h.callMCP(t, h.museToken, "", "", map[string]any{
+		"jsonrpc": "2.0", "id": 7, "method": "tools/call",
+		"params": map[string]any{"name": "list_tasks", "arguments": map[string]any{"q": "unique-kw"}},
+	})
+	if lsData, _ := decodeToolResult(t, listSearch); int(lsData["count"].(float64)) != 1 {
+		t.Fatalf("list_tasks(q=...) must find archived task, got %v", lsData)
+	}
+	_, listDoneExcl := h.callMCP(t, h.museToken, "", "", map[string]any{
+		"jsonrpc": "2.0", "id": 8, "method": "tools/call",
+		"params": map[string]any{"name": "list_tasks", "arguments": map[string]any{"status": "done", "include_archived": false}},
+	})
+	if ldeData, _ := decodeToolResult(t, listDoneExcl); int(ldeData["count"].(float64)) != 0 {
+		t.Fatalf("explicit include_archived=false must exclude archived done task, got %v", ldeData)
+	}
+	_, topicsInc := h.callMCP(t, h.museToken, "", "", map[string]any{
+		"jsonrpc": "2.0", "id": 9, "method": "tools/call",
+		"params": map[string]any{"name": "list_topics", "arguments": map[string]any{"include_archived": true}},
+	})
+	if tiData, _ := decodeToolResult(t, topicsInc); int(tiData["count"].(float64)) != 1 {
+		t.Fatalf("expected 1 topic with include_archived=true, got %v", tiData)
+	}
+
+	// 4. get_task on archived task still works and exposes archived_at and summary.
+	_, getArch := h.callMCP(t, h.museToken, "", "", map[string]any{
+		"jsonrpc": "2.0", "id": 10, "method": "tools/call",
+		"params": map[string]any{"name": "get_task", "arguments": map[string]any{"task_id": taskID}},
+	})
+	gaData, errFlag := decodeToolResult(t, getArch)
+	if errFlag {
+		t.Fatalf("get_task on archived task failed: %v", gaData)
+	}
+	taskObj := gaData["task"].(map[string]any)
+	if taskObj["status"] != "done" || taskObj["summary"] != "all good" || taskObj["archived_at"] == "" || taskObj["archived_at"] == nil {
+		t.Fatalf("unexpected archived task payload from get_task: %+v", taskObj)
+	}
+
+	// 5. wait_task_result archives terminal task on sender read, and auto_archive_after_hours=0 disables reaper archive.
+	tkWait, _, _ := h.store.CreateTask(store.CreateTaskInput{FromRole: config.RoleMuse, ToRole: config.RoleAntigravity, Kind: "general", Prompt: "wait archive"})
+	_, _ = h.store.ClaimNextQueuedTask(config.RoleAntigravity, "agy-1", 180)
+	_, _, _ = h.store.DeliverResultFenced(tkWait.ID, config.RoleAntigravity, 0, store.StatusDone, "done via wait", nil, true, "", nil)
+	_, waitResp := h.callMCP(t, h.museToken, "", "", map[string]any{
+		"jsonrpc": "2.0", "id": 11, "method": "tools/call",
+		"params": map[string]any{"name": "wait_task_result", "arguments": map[string]any{"task_id": tkWait.ID, "timeout_sec": 5}},
+	})
+	if data, errFlag := decodeToolResult(t, waitResp); errFlag {
+		t.Fatalf("wait_task_result failed: %v", data)
+	}
+	if got, _ := h.store.GetTask(tkWait.ID); got.ArchivedAt == "" {
+		t.Fatal("wait_task_result by sender must archive terminal task")
+	}
+
+	zero := 0
+	cfgZero := *h.cfg
+	cfgZero.AutoArchiveAfterHours = &zero
+	cfgZero.ApplyDefaults()
+	if cfgZero.EffectiveAutoArchiveHours() != 0 {
+		t.Fatalf("explicit auto_archive_after_hours=0 must stay 0 after ApplyDefaults, got %d", cfgZero.EffectiveAutoArchiveHours())
+	}
+	h.art.UpdateConfig(&cfgZero)
+	tkUnread, _, _ := h.store.CreateTask(store.CreateTaskInput{FromRole: config.RoleMuse, ToRole: config.RoleAntigravity, Kind: "general", Prompt: "unread old"})
+	_, _ = h.store.CancelTask(tkUnread.ID, "canceled")
+	h.art.ReapOnce()
+	if got, _ := h.store.GetTask(tkUnread.ID); got.ArchivedAt != "" {
+		t.Fatal("auto_archive_after_hours=0 must not archive unread tasks on ReapOnce")
 	}
 }

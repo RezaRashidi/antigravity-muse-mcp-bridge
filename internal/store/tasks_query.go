@@ -83,7 +83,7 @@ func (s *Store) GetTasksByIDs(ids []string) (map[string]*Task, error) {
 
 // ListTasks returns tasks matching optional filters ordered newest-first.
 func (s *Store) ListTasks(toRole, fromRole, status, kind string, limit int) ([]*Task, error) {
-	return s.listTasksInternal("", toRole, fromRole, status, kind, "", limit, false)
+	return s.listTasksInternal("", toRole, fromRole, status, kind, "", limit, false, false)
 }
 
 // ListRunningTasks returns running tasks ordered oldest-first so stuck tasks never hide behind newer ones.
@@ -91,7 +91,7 @@ func (s *Store) ListRunningTasks(toRole string, limit int) ([]*Task, error) {
 	if limit <= 0 || limit > 500 {
 		limit = 500
 	}
-	return s.listTasksInternal("", toRole, "", StatusRunning, "", "", limit, true)
+	return s.listTasksInternal("", toRole, "", StatusRunning, "", "", limit, true, true)
 }
 
 // GetTaskRunGenAndStatus returns only run_gen and status without reading multi-KB prompt/summary columns.
@@ -115,8 +115,13 @@ func (s *Store) ListTasksSummaryScoped(actorRole, direction, status, kind string
 	return s.ListTasksSummaryFiltered(actorRole, direction, status, kind, "", limit)
 }
 
-// ListTasksSummaryFiltered returns compact TaskSummary rows with optional text search across prompt/summary/kind.
+// ListTasksSummaryFiltered returns compact TaskSummary rows with optional text search across prompt/summary/kind, excluding archived tasks.
 func (s *Store) ListTasksSummaryFiltered(actorRole, direction, status, kind, searchQ string, limit int) ([]TaskSummary, error) {
+	return s.ListTasksSummaryFilteredWithArchived(actorRole, direction, status, kind, searchQ, limit, false)
+}
+
+// ListTasksSummaryFilteredWithArchived returns compact TaskSummary rows with optional text search and includeArchived toggle.
+func (s *Store) ListTasksSummaryFilteredWithArchived(actorRole, direction, status, kind, searchQ string, limit int, includeArchived bool) ([]TaskSummary, error) {
 	toRole, fromRole, eitherRole := "", "", ""
 	if actorRole != config.RoleAdmin {
 		switch strings.ToLower(strings.TrimSpace(direction)) {
@@ -155,6 +160,9 @@ func (s *Store) ListTasksSummaryFiltered(actorRole, direction, status, kind, sea
 		conds = append(conds, "kind=?")
 		args = append(args, kind)
 	}
+	if !includeArchived {
+		conds = append(conds, "archived_at=''")
+	}
 	if strings.TrimSpace(searchQ) != "" {
 		pat := escapeLikePattern(searchQ)
 		conds = append(conds, `(prompt LIKE ? ESCAPE '\' OR summary LIKE ? ESCAPE '\' OR kind LIKE ? ESCAPE '\')`)
@@ -163,7 +171,7 @@ func (s *Store) ListTasksSummaryFiltered(actorRole, direction, status, kind, sea
 	q := `SELECT id, parent_task_id, from_role, to_role, kind, status, priority, deadline_at,
 		substr(prompt, 1, 201), substr(summary, 1, 201),
 		project_key, git_branch, model, requires_human_approval,
-		result_artifact_ids_json, error_msg, created_at, updated_at
+		result_artifact_ids_json, error_msg, archived_at, created_at, updated_at
 		FROM tasks`
 	if len(conds) > 0 {
 		q += " WHERE " + strings.Join(conds, " AND ") // #nosec G202 -- conds are fixed parameterized SQL predicates
@@ -184,7 +192,7 @@ func (s *Store) ListTasksSummaryFiltered(actorRole, direction, status, kind, sea
 			&ts.ID, &ts.ParentTaskID, &ts.FromRole, &ts.ToRole, &ts.Kind, &ts.Status, &ts.Priority, &ts.DeadlineAt,
 			&ts.PromptPreview, &ts.SummaryPreview,
 			&ts.ProjectKey, &ts.GitBranch, &ts.Model, &reqHuman,
-			&resArtStr, &ts.ErrorMsg, &ts.CreatedAt, &ts.UpdatedAt,
+			&resArtStr, &ts.ErrorMsg, &ts.ArchivedAt, &ts.CreatedAt, &ts.UpdatedAt,
 		); sErr != nil {
 			return nil, sErr
 		}
@@ -206,8 +214,13 @@ func (s *Store) ListTasksScoped(actorRole, direction, status, kind string, limit
 	return s.ListTasksFiltered(actorRole, direction, status, kind, "", limit)
 }
 
-// ListTasksFiltered enforces role isolation and supports optional text search across prompt/summary/kind.
+// ListTasksFiltered enforces role isolation and supports optional text search across prompt/summary/kind, excluding archived tasks.
 func (s *Store) ListTasksFiltered(actorRole, direction, status, kind, searchQ string, limit int) ([]*Task, error) {
+	return s.ListTasksFilteredWithArchived(actorRole, direction, status, kind, searchQ, limit, false)
+}
+
+// ListTasksFilteredWithArchived enforces role isolation and supports optional text search and includeArchived toggle.
+func (s *Store) ListTasksFilteredWithArchived(actorRole, direction, status, kind, searchQ string, limit int, includeArchived bool) ([]*Task, error) {
 	toRole, fromRole, eitherRole := "", "", ""
 	if actorRole != config.RoleAdmin {
 		switch strings.ToLower(strings.TrimSpace(direction)) {
@@ -219,10 +232,10 @@ func (s *Store) ListTasksFiltered(actorRole, direction, status, kind, searchQ st
 			eitherRole = actorRole
 		}
 	}
-	return s.listTasksInternal(eitherRole, toRole, fromRole, status, kind, searchQ, limit, false)
+	return s.listTasksInternal(eitherRole, toRole, fromRole, status, kind, searchQ, limit, false, includeArchived)
 }
 
-func (s *Store) listTasksInternal(eitherRole, toRole, fromRole, status, kind, searchQ string, limit int, oldestFirst bool) ([]*Task, error) {
+func (s *Store) listTasksInternal(eitherRole, toRole, fromRole, status, kind, searchQ string, limit int, oldestFirst, includeArchived bool) ([]*Task, error) {
 	if limit <= 0 {
 		limit = 25
 	} else if !oldestFirst && limit > 50 {
@@ -249,6 +262,9 @@ func (s *Store) listTasksInternal(eitherRole, toRole, fromRole, status, kind, se
 	if kind != "" {
 		conds = append(conds, "kind=?")
 		args = append(args, kind)
+	}
+	if !includeArchived {
+		conds = append(conds, "archived_at=''")
 	}
 	if strings.TrimSpace(searchQ) != "" {
 		pat := escapeLikePattern(searchQ)
@@ -281,15 +297,26 @@ func (s *Store) listTasksInternal(eitherRole, toRole, fromRole, status, kind, se
 	return out, rows.Err()
 }
 
-// ListOpenTopics returns only short title + status metadata of open tasks (queued/running/needs_input) without chat text.
+// ListOpenTopics returns only short title + status metadata of open unarchived tasks without chat text.
 func (s *Store) ListOpenTopics(actorRole, direction string, limit int) ([]TopicItem, error) {
+	return s.ListTopics(actorRole, direction, false, limit)
+}
+
+// ListTopics returns short title + status metadata of tasks without chat text.
+// When includeArchived is false, only open unarchived tasks (queued/running/needs_input) are returned.
+// When includeArchived is true, completed and archived tasks are also included.
+func (s *Store) ListTopics(actorRole, direction string, includeArchived bool, limit int) ([]TopicItem, error) {
 	if limit <= 0 {
 		limit = 25
 	} else if limit > 50 {
 		limit = 50
 	}
-	conds := []string{"status IN (?, ?, ?)"}
-	args := []any{StatusQueued, StatusRunning, StatusNeedsInput}
+	var conds []string
+	var args []any
+	if !includeArchived {
+		conds = append(conds, "status IN (?, ?, ?)", "archived_at=''")
+		args = append(args, StatusQueued, StatusRunning, StatusNeedsInput)
+	}
 	if actorRole != config.RoleAdmin {
 		switch strings.ToLower(strings.TrimSpace(direction)) {
 		case "inbox":
@@ -303,8 +330,11 @@ func (s *Store) ListOpenTopics(actorRole, direction string, limit int) ([]TopicI
 			args = append(args, actorRole, actorRole)
 		}
 	}
-	q := `SELECT id, from_role, to_role, kind, status, priority, deadline_at, substr(prompt, 1, 101), updated_at FROM tasks WHERE ` +
-		strings.Join(conds, " AND ") + ` ORDER BY priority DESC, updated_at DESC LIMIT ?` // #nosec G202 -- conds are fixed parameterized SQL predicates
+	q := `SELECT id, from_role, to_role, kind, status, priority, deadline_at, substr(prompt, 1, 101), archived_at, updated_at FROM tasks`
+	if len(conds) > 0 {
+		q += ` WHERE ` + strings.Join(conds, " AND ") // #nosec G202 -- conds are fixed parameterized SQL predicates
+	}
+	q += ` ORDER BY priority DESC, updated_at DESC LIMIT ?`
 	args = append(args, limit)
 	rows, err := s.rdb.Query(q, args...)
 	if err != nil {
@@ -314,7 +344,7 @@ func (s *Store) ListOpenTopics(actorRole, direction string, limit int) ([]TopicI
 	var out []TopicItem
 	for rows.Next() {
 		var it TopicItem
-		if err := rows.Scan(&it.ID, &it.FromRole, &it.ToRole, &it.Kind, &it.Status, &it.Priority, &it.DeadlineAt, &it.Title, &it.UpdatedAt); err != nil {
+		if err := rows.Scan(&it.ID, &it.FromRole, &it.ToRole, &it.Kind, &it.Status, &it.Priority, &it.DeadlineAt, &it.Title, &it.ArchivedAt, &it.UpdatedAt); err != nil {
 			return nil, err
 		}
 		it.Title = strings.Join(strings.Fields(strings.TrimSpace(it.Title)), " ")

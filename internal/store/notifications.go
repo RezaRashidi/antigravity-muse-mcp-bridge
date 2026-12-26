@@ -51,11 +51,43 @@ func enqueueNotificationTx(tx *sql.Tx, taskID string, runGen int, notifyMode, fr
 // MarkResultFetched records that the task sender (from_role) has read a ready result,
 // allowing auto-mode completion notifications to skip redundant popups without admin inspections suppressing them.
 func (s *Store) MarkResultFetched(taskID, actorRole string) {
+	s.MarkResultFetchedWithArchive(taskID, actorRole, false)
+}
+
+// MarkResultFetchedWithArchive records that the task sender (from_role) has read a ready result,
+// and optionally auto-archives terminal tasks (done/failed/canceled).
+func (s *Store) MarkResultFetchedWithArchive(taskID, actorRole string, autoArchive bool) {
 	if taskID == "" || actorRole == "" {
 		return
 	}
+	now := nowRFC3339()
+	if autoArchive {
+		_, _ = s.wdb.Exec(`UPDATE tasks SET
+			result_fetched_at = CASE WHEN result_fetched_at='' THEN ? ELSE result_fetched_at END,
+			archived_at = CASE WHEN status IN (?, ?, ?) AND archived_at='' THEN ? ELSE archived_at END
+			WHERE id=? AND from_role=? AND status IN (?, ?, ?, ?) AND (result_fetched_at='' OR (status IN (?, ?, ?) AND archived_at=''))`,
+			now, StatusDone, StatusFailed, StatusCanceled, now,
+			taskID, actorRole, StatusDone, StatusFailed, StatusCanceled, StatusNeedsInput,
+			StatusDone, StatusFailed, StatusCanceled)
+		return
+	}
 	_, _ = s.wdb.Exec(`UPDATE tasks SET result_fetched_at=? WHERE id=? AND from_role=? AND status IN (?, ?, ?, ?) AND result_fetched_at=''`,
-		nowRFC3339(), taskID, actorRole, StatusDone, StatusFailed, StatusCanceled, StatusNeedsInput)
+		now, taskID, actorRole, StatusDone, StatusFailed, StatusCanceled, StatusNeedsInput)
+}
+
+// ArchiveExpiredTasks archives terminal tasks (done/failed/canceled) whose updated_at is at or before now - afterHours.
+func (s *Store) ArchiveExpiredTasks(afterHours int) (int64, error) {
+	if afterHours <= 0 {
+		return 0, nil
+	}
+	now := time.Now().UTC()
+	cutoff := now.Add(-time.Duration(afterHours) * time.Hour).Format(time.RFC3339)
+	res, err := s.wdb.Exec(`UPDATE tasks SET archived_at=? WHERE status IN (?, ?, ?) AND archived_at='' AND updated_at <= ?`,
+		now.Format(time.RFC3339), StatusDone, StatusFailed, StatusCanceled, cutoff)
+	if err != nil {
+		return 0, err
+	}
+	return res.RowsAffected()
 }
 
 // ClaimNextNotification reclaims expired sending leases and atomically leases one due pending notification.

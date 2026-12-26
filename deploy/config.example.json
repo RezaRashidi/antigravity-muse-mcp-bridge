@@ -24,5 +24,6 @@
   "daemon_ca_file": "/root/.config/antigravity/local_ca_bundle.pem",
   "antigravity_home": "/root/.gemini/antigravity",
   "allowed_upload_dirs": [],
-  "auto_archive_done": true
+  "auto_archive_done": true,
+  "auto_archive_after_hours": 24
 }

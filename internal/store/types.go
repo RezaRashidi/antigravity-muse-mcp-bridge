@@ -101,6 +101,7 @@ type Task struct {
 	NotifyMode            string          `json:"notify_mode,omitempty"`
 	OriginConversationID  string          `json:"origin_conversation_id,omitempty"`
 	ResultFetchedAt       string          `json:"-"`
+	ArchivedAt            string          `json:"archived_at,omitempty"`
 	RequiresHumanApproval bool            `json:"requires_human_approval,omitempty"`
 	HumanApproved         *bool           `json:"human_approved,omitempty"`
 	Question              string          `json:"question,omitempty"`
@@ -136,6 +137,7 @@ type TaskSummary struct {
 	RequiresHumanApproval bool     `json:"requires_human_approval,omitempty"`
 	ResultArtifactIDs     []string `json:"result_artifact_ids,omitempty"`
 	ErrorMsg              string   `json:"error,omitempty"`
+	ArchivedAt            string   `json:"archived_at,omitempty"`
 	CreatedAt             string   `json:"created_at"`
 	UpdatedAt             string   `json:"updated_at"`
 }
@@ -202,6 +204,7 @@ type TopicItem struct {
 	Priority   int    `json:"priority"`
 	DeadlineAt string `json:"deadline_at,omitempty"`
 	Title      string `json:"title"`
+	ArchivedAt string `json:"archived_at,omitempty"`
 	UpdatedAt  string `json:"updated_at"`
 }
 

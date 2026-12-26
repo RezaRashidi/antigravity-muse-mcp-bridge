@@ -63,6 +63,7 @@ CREATE TABLE IF NOT EXISTS tasks (
 	notify_mode TEXT NOT NULL DEFAULT '',
 	origin_conversation_id TEXT NOT NULL DEFAULT '',
 	result_fetched_at TEXT NOT NULL DEFAULT '',
+	archived_at TEXT NOT NULL DEFAULT '',
 	requires_human_approval INTEGER NOT NULL DEFAULT 0,
 	human_approved INTEGER,
 	question TEXT NOT NULL DEFAULT '',
@@ -83,6 +84,7 @@ CREATE INDEX IF NOT EXISTS idx_tasks_to_status ON tasks(to_role, status, created
 CREATE INDEX IF NOT EXISTS idx_tasks_to_created ON tasks(to_role, created_at);
 CREATE INDEX IF NOT EXISTS idx_tasks_from_created ON tasks(from_role, created_at);
 CREATE INDEX IF NOT EXISTS idx_tasks_status_created ON tasks(status, created_at);
+CREATE INDEX IF NOT EXISTS idx_tasks_archived ON tasks(archived_at, status, updated_at);
 CREATE INDEX IF NOT EXISTS idx_tasks_lease ON tasks(to_role, status, lease_expires_at);
 CREATE UNIQUE INDEX IF NOT EXISTS idx_tasks_idemp ON tasks(from_role, idempotency_key) WHERE idempotency_key != '';
 
@@ -249,6 +251,17 @@ CREATE INDEX IF NOT EXISTS idx_notif_lease ON task_notifications(status, lease_e
 			}
 		}
 		if _, err := db.Exec(`PRAGMA user_version = 6`); err != nil {
+			return fmt.Errorf("set schema version: %w", err)
+		}
+	}
+	if schemaVer < 7 {
+		if err := ensureColumn(db, "tasks", "archived_at", "archived_at TEXT NOT NULL DEFAULT ''"); err != nil {
+			return fmt.Errorf("migrate tasks.archived_at: %w", err)
+		}
+		if _, err := db.Exec(`CREATE INDEX IF NOT EXISTS idx_tasks_archived ON tasks(archived_at, status, updated_at)`); err != nil {
+			return fmt.Errorf("create idx_tasks_archived: %w", err)
+		}
+		if _, err := db.Exec(`PRAGMA user_version = 7`); err != nil {
 			return fmt.Errorf("set schema version: %w", err)
 		}
 	}
