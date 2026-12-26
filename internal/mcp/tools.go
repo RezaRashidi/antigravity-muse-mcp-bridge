@@ -188,9 +188,12 @@ func (s *Server) toolPostMessage(ctx context.Context, req *sdkmcp.CallToolReques
 	if err := s.art.ValidateAccessForTask(in.ArtifactIDs, p.Role, p.ScopedTaskID); err != nil {
 		return toolErr(err.Error())
 	}
-	msg, err := s.store.AddMessage(existing.ID, p.Role, strings.TrimSpace(in.Text), in.ArtifactIDs)
+	msg, prevConvID, err := s.store.AddMessageWithPrevConv(existing.ID, p.Role, strings.TrimSpace(in.Text), in.ArtifactIDs)
 	if err != nil {
 		return toolErr(err.Error())
+	}
+	if prevConvID != "" && s.agy != nil {
+		s.agy.EnqueueCancel(prevConvID)
 	}
 	s.store.LogAudit(p.Role, p.TokenID, ip, "post_task_message", existing.ID, "ok", "")
 	return toolOK(msg)
@@ -245,7 +248,7 @@ func (s *Server) toolHeartbeat(ctx context.Context, req *sdkmcp.CallToolRequest)
 	if p.Role == config.RoleAntigravity {
 		leaseSec = max(300, cfg.TaskTimeoutMin*60)
 	}
-	t, err := s.store.HeartbeatTask(in.TaskID, p.Role, strings.TrimSpace(in.ProgressNote), leaseSec)
+	t, err := s.store.HeartbeatTaskOwned(in.TaskID, p.Role, p.TokenID, strings.TrimSpace(in.ProgressNote), leaseSec)
 	if err != nil {
 		return toolErr(err.Error())
 	}
@@ -282,15 +285,10 @@ func (s *Server) toolDeliverResult(ctx context.Context, req *sdkmcp.CallToolRequ
 		}
 	}
 	normStatus := strings.ToLower(strings.TrimSpace(in.Status))
-	if normStatus == store.StatusDone && len(in.ArtifactIDs) == 0 && !in.NoArtifact {
-		if existing, gErr := s.store.GetTask(in.TaskID); gErr == nil && store.IsMediaKind(existing.Kind) {
-			return toolErr("media task (" + existing.Kind + ") cannot be marked done without artifact_ids; upload output via upload_artifact first or pass no_artifact=true explicitly")
-		}
-	}
 	if err := s.art.ValidateAccessForTask(in.ArtifactIDs, p.Role, p.ScopedTaskID); err != nil {
 		return toolErr(err.Error())
 	}
-	t, changed, err := s.store.DeliverResultFenced(in.TaskID, p.Role, p.ScopedRunGen, normStatus, strings.TrimSpace(in.Summary), in.ArtifactIDs, branch, in.Metadata)
+	t, changed, err := s.store.DeliverResultFenced(in.TaskID, p.Role, p.ScopedRunGen, normStatus, strings.TrimSpace(in.Summary), in.ArtifactIDs, in.NoArtifact, branch, in.Metadata)
 	if err != nil {
 		return toolErr(err.Error())
 	}

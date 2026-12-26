@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"time"
+	"unicode/utf8"
 
 	"agy-muse-mcp/internal/config"
 )
@@ -161,36 +162,42 @@ func (s *Store) deleteInBatches(query string, args ...any) {
 
 const (
 	maxMessagesPerTask     = 100
-	maxMessageBytesPerTask = 512 * 1024
+	maxMessageRunesPerTask = 512 * 1024
 )
 
-// AddMessage atomically appends a message (with per-task count/byte caps) and only resumes non-human-gated needs_input tasks.
+// AddMessage atomically appends a message (with per-task count/char caps) and only resumes non-human-gated needs_input tasks.
 func (s *Store) AddMessage(taskID, fromRole, body string, artifactIDs []string) (*TaskMessage, error) {
+	msg, _, err := s.AddMessageWithPrevConv(taskID, fromRole, body, artifactIDs)
+	return msg, err
+}
+
+// AddMessageWithPrevConv appends a message and returns any superseded agy_conversation_id when resuming from needs_input.
+func (s *Store) AddMessageWithPrevConv(taskID, fromRole, body string, artifactIDs []string) (*TaskMessage, string, error) {
 	tx, err := s.wdb.Begin()
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
 	defer func() { _ = tx.Rollback() }()
 
 	t, err := scanTask(tx.QueryRow(taskSelectSQL+` WHERE id=?`, taskID))
 	if errors.Is(err, sql.ErrNoRows) {
-		return nil, ErrNotFound
+		return nil, "", ErrNotFound
 	}
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
 	if isTerminalStatus(t.Status) {
-		return nil, ErrInvalidTransition
+		return nil, "", ErrInvalidTransition
 	}
 	if t.Status == StatusNeedsInput && t.RequiresHumanApproval && fromRole != config.RoleAdmin && fromRole != t.ToRole {
-		return nil, ErrHumanApprovalLocked
+		return nil, "", ErrHumanApprovalLocked
 	}
-	var msgCount, msgBytes int64
-	if err := tx.QueryRow(`SELECT COUNT(*), COALESCE(SUM(LENGTH(body)), 0) FROM task_messages WHERE task_id=?`, taskID).Scan(&msgCount, &msgBytes); err != nil {
-		return nil, err
+	var msgCount, msgRunes int64
+	if err := tx.QueryRow(`SELECT COUNT(*), COALESCE(SUM(LENGTH(body)), 0) FROM task_messages WHERE task_id=?`, taskID).Scan(&msgCount, &msgRunes); err != nil {
+		return nil, "", err
 	}
-	if msgCount >= maxMessagesPerTask || msgBytes+int64(len(body)) > maxMessageBytesPerTask {
-		return nil, ErrMessageLimitExceeded
+	if msgCount >= maxMessagesPerTask || msgRunes+int64(utf8.RuneCountInString(body)) > maxMessageRunesPerTask {
+		return nil, "", ErrMessageLimitExceeded
 	}
 	arts := nonNilSlice(artifactIDs)
 	artJSON, _ := json.Marshal(arts)
@@ -198,48 +205,51 @@ func (s *Store) AddMessage(taskID, fromRole, body string, artifactIDs []string) 
 	res, err := tx.Exec(`INSERT INTO task_messages (task_id, from_role, body, artifact_ids_json, created_at) VALUES (?, ?, ?, ?, ?)`,
 		taskID, fromRole, body, string(artJSON), now)
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
 	msgID, _ := res.LastInsertId()
 	if err := insertTaskArtifacts(tx, taskID, arts); err != nil {
-		return nil, err
+		return nil, "", err
 	}
 	resumed := false
+	prevConvID := ""
 	if t.Status == StatusNeedsInput && !t.RequiresHumanApproval && fromRole != t.ToRole {
+		prevConvID = t.AgyConversationID
 		uRes, uErr := tx.Exec(`UPDATE tasks SET status=?, agy_conversation_id='', updated_at=? WHERE id=? AND status=? AND requires_human_approval=0`,
 			StatusQueued, now, taskID, StatusNeedsInput)
 		if uErr != nil {
-			return nil, uErr
+			return nil, "", uErr
 		}
 		if aff, _ := uRes.RowsAffected(); aff > 0 {
 			resumed = true
 		}
 	}
 	if err := tx.Commit(); err != nil {
-		return nil, err
+		return nil, "", err
 	}
 	if resumed {
 		s.Notify(t.ToRole)
 		s.Notify("task:" + taskID)
 	}
-	return &TaskMessage{ID: msgID, TaskID: taskID, FromRole: fromRole, Body: body, ArtifactIDs: arts, CreatedAt: now}, nil
+	return &TaskMessage{ID: msgID, TaskID: taskID, FromRole: fromRole, Body: body, ArtifactIDs: arts, CreatedAt: now}, prevConvID, nil
 }
 
 // ListMessages returns up to 200 messages for a task in chronological order.
 func (s *Store) ListMessages(taskID string) ([]TaskMessage, error) {
-	return s.ListMessagesPaged(taskID, 200, 0)
+	msgs, _, err := s.ListMessagesPaged(taskID, 200, 0)
+	return msgs, err
 }
 
-// ListMessagesPaged returns paginated messages for a task with id > afterID.
-func (s *Store) ListMessagesPaged(taskID string, limit int, afterID int64) ([]TaskMessage, error) {
+// ListMessagesPaged returns paginated messages with id > afterID and reports whether more messages exist.
+func (s *Store) ListMessagesPaged(taskID string, limit int, afterID int64) ([]TaskMessage, bool, error) {
 	if limit <= 0 {
 		limit = 50
 	} else if limit > 200 {
 		limit = 200
 	}
-	rows, err := s.rdb.Query(`SELECT id, task_id, from_role, body, artifact_ids_json, created_at FROM task_messages WHERE task_id=? AND id > ? ORDER BY id ASC LIMIT ?`, taskID, afterID, limit)
+	rows, err := s.rdb.Query(`SELECT id, task_id, from_role, body, artifact_ids_json, created_at FROM task_messages WHERE task_id=? AND id > ? ORDER BY id ASC LIMIT ?`, taskID, afterID, limit+1)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	defer rows.Close()
 	var out []TaskMessage
@@ -247,12 +257,19 @@ func (s *Store) ListMessagesPaged(taskID string, limit int, afterID int64) ([]Ta
 		var m TaskMessage
 		var artJSON string
 		if err := rows.Scan(&m.ID, &m.TaskID, &m.FromRole, &m.Body, &artJSON, &m.CreatedAt); err != nil {
-			return nil, err
+			return nil, false, err
 		}
 		_ = json.Unmarshal([]byte(artJSON), &m.ArtifactIDs)
 		out = append(out, m)
 	}
-	return out, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, false, err
+	}
+	hasMore := len(out) > limit
+	if hasMore {
+		out = out[:limit]
+	}
+	return out, hasMore, nil
 }
 
 // LogAudit enqueues an audit event asynchronously so hot read/download paths never block on SQLite writes.

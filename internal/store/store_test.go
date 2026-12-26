@@ -141,4 +141,40 @@ func TestClaimExcludingAndAsyncAuditFlush(t *testing.T) {
 	if snap, err := st.MetricsSnapshot(); err != nil || snap.TotalTasks == 0 {
 		t.Fatalf("unexpected MetricsSnapshot: %+v err=%v", snap, err)
 	}
+
+	// Non-admin cannot deliver a queued task, and non-owner gets ErrInvalidTransition (never media-kind oracle).
+	qMedia, _, err := st.CreateTask(CreateTaskInput{FromRole: config.RoleMuse, ToRole: config.RoleAntigravity, Kind: "media_task", Prompt: "queued media"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := st.DeliverResultFenced(qMedia.ID, config.RoleAntigravity, 0, StatusDone, "early", nil, false, "", nil); err != ErrInvalidTransition {
+		t.Fatalf("delivering queued task as non-admin must return ErrInvalidTransition, got %v", err)
+	}
+	if _, _, err := st.DeliverResultFenced(qMedia.ID, config.RoleMuse, 0, StatusDone, "probe", nil, false, "", nil); err != ErrInvalidTransition {
+		t.Fatalf("non-owner probing media task must return ErrInvalidTransition without kind leak, got %v", err)
+	}
+
+	// Overdue deadline_at queued task is automatically expired to StatusFailed on claim.
+	tOverdue, _, err := st.CreateTask(CreateTaskInput{FromRole: config.RoleAntigravity, ToRole: config.RoleMuse, Kind: "research", DeadlineAt: "2020-01-01T00:00:00Z", Prompt: "expired"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = st.ClaimNextQueuedTask(config.RoleMuse, "muse-worker", 180)
+	if got, err := st.GetTask(tOverdue.ID); err != nil || got.Status != StatusFailed || got.ErrorMsg != "deadline_exceeded" {
+		t.Fatalf("expected overdue task failed with deadline_exceeded, got %+v err=%v", got, err)
+	}
+
+	// HeartbeatTaskOwned enforces claimed_by ownership for RoleMuse.
+	if _, err := st.HeartbeatTaskOwned(claimedUrg.ID, config.RoleMuse, "other-worker", "", 180); err != ErrInvalidTransition {
+		t.Fatalf("wrong worker must not heartbeat another worker's muse task, got %v", err)
+	}
+	if _, err := st.HeartbeatTaskOwned(claimedUrg.ID, config.RoleMuse, "muse-worker", "still working", 180); err != nil {
+		t.Fatalf("owning worker heartbeat failed: %v", err)
+	}
+
+	// ListMessagesPaged reports hasMore accurately.
+	_, _ = st.AddMessage(claimedUrg.ID, config.RoleMuse, "m2", nil)
+	if msgs, hasMore, err := st.ListMessagesPaged(claimedUrg.ID, 1, 0); err != nil || len(msgs) != 1 || !hasMore {
+		t.Fatalf("expected len=1 hasMore=true, got len=%d hasMore=%v err=%v", len(msgs), hasMore, err)
+	}
 }

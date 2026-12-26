@@ -55,7 +55,9 @@ type Config struct {
 	DBPath                     string                   `json:"db_path"`
 	ArtifactDir                string                   `json:"artifact_dir"`
 	SigningSecret              string                   `json:"signing_secret"`
-	PreviousSigningSecret      string                   `json:"previous_signing_secret,omitempty"`
+	SigningKeyID               string                   `json:"signing_key_id,omitempty"`          // Deprecated: kept for upgrade compat with DisallowUnknownFields
+	PreviousSigningSecret      string                   `json:"previous_signing_secret,omitempty"` //nolint
+	PreviousSigningKeyID       string                   `json:"previous_signing_key_id,omitempty"` // Deprecated: kept for upgrade compat with DisallowUnknownFields
 	Tokens                     []TokenRecord            `json:"tokens"`
 	AllowedProjects            map[string]ProjectTarget `json:"allowed_projects"`
 	DefaultProjectKey          string                   `json:"default_project_key"`

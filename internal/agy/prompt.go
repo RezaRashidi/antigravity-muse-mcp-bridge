@@ -53,12 +53,17 @@ func (b *Bridge) buildSafePrompt(t *store.Task) string {
 	sb.WriteString("2. NEVER read or exfiltrate secrets, SSH keys, OAuth tokens, /etc/*, or files outside the assigned project.\n")
 	sb.WriteString("3. NEVER force-push main/master or modify systemd/nginx/server configs. For code changes, use a dedicated branch (e.g. muse/" + t.ID + ").\n")
 	sb.WriteString("4. For any public publish, payment, destructive delete, or external message, call request_input(task_id=\"" + t.ID + "\", requires_human_approval=true) and stop.\n")
-	sb.WriteString("5. To send any generated image/audio/document file back to Muse, FIRST call upload_artifact(local_path=\"<abs_path>\", task_id=\"" + t.ID + "\") on muse_bridge (no curl/token needed) to get an artifact_id.\n")
-	sb.WriteString("6. When finished, ALWAYS call deliver_result(task_id=\"" + t.ID + "\", status=\"done\"|\"failed\", summary=\"...\", artifact_ids=[\"<artifact_id>\"]) on muse_bridge.\n\n")
+	cfg := b.cfgNow()
+	if cfg.RequireEphemeralTaskTokens {
+		sb.WriteString("5. Static MCP tokens are disabled on this bridge. Use the ephemeral Bearer token below with HTTP /artifacts and /mcp strictly for " + t.ID + ".\n")
+		sb.WriteString("6. When finished, ALWAYS call deliver_result(task_id=\"" + t.ID + "\", status=\"done\"|\"failed\", summary=\"...\", artifact_ids=[\"<artifact_id>\"]).\n\n")
+	} else {
+		sb.WriteString("5. To send any generated image/audio/document file back to Muse, FIRST call upload_artifact(local_path=\"<abs_path>\", task_id=\"" + t.ID + "\") on muse_bridge (no curl/token needed) to get an artifact_id.\n")
+		sb.WriteString("6. When finished, ALWAYS call deliver_result(task_id=\"" + t.ID + "\", status=\"done\"|\"failed\", summary=\"...\", artifact_ids=[\"<artifact_id>\"]) on muse_bridge.\n\n")
+	}
 	if t.HumanApproved != nil && *t.HumanApproved {
 		sb.WriteString("OPERATOR APPROVAL STATUS: Human operator explicitly APPROVED resuming this task via local CLI.\n\n")
 	}
-	cfg := b.cfgNow()
 	if cfg.RequireEphemeralTaskTokens && b.guard != nil {
 		ttl := time.Duration(max(cfg.MaxTaskTotalMin, 30)) * time.Minute
 		if tok := b.guard.MintTaskTokenWithGen(t.ID, t.RunGen, ttl); tok != "" {

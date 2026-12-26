@@ -84,12 +84,16 @@ func (s *Server) buildTaskPayload(t *store.Task, role string, extra map[string]a
 }
 
 func (s *Server) buildTaskPayloadPaged(t *store.Task, role string, msgLimit int, msgAfterID int64, extra map[string]any) map[string]any {
-	msgs, _ := s.store.ListMessagesPaged(t.ID, msgLimit, msgAfterID)
+	msgs, hasMore, _ := s.store.ListMessagesPaged(t.ID, msgLimit, msgAfterID)
 	payload := map[string]any{
-		"task":             t,
-		"messages":         msgs,
-		"input_artifacts":  s.art.ResolveViews(t.ArtifactIDs, role),
-		"result_artifacts": s.art.ResolveViews(t.ResultArtifactIDs, role),
+		"task":              t,
+		"messages":          msgs,
+		"messages_has_more": hasMore,
+		"input_artifacts":   s.art.ResolveViews(t.ArtifactIDs, role),
+		"result_artifacts":  s.art.ResolveViews(t.ResultArtifactIDs, role),
+	}
+	if hasMore && len(msgs) > 0 {
+		payload["next_message_after_id"] = msgs[len(msgs)-1].ID
 	}
 	if msgArts := s.art.ResolveViews(collectMessageArtifactIDs(msgs), role); len(msgArts) > 0 {
 		payload["message_artifacts"] = msgArts
@@ -272,6 +276,9 @@ func (s *Server) toolListTasks(ctx context.Context, req *sdkmcp.CallToolRequest)
 	in.Query = strings.TrimSpace(in.Query)
 	if len(in.Query) > 120 {
 		return toolErr("q exceeds 120 chars")
+	}
+	if in.Query != "" && !s.guard.AllowRate(p.TokenID, "list_tasks_search", 10, 20) {
+		return toolErr("list_tasks search rate limit exceeded")
 	}
 	if in.IncludePrompt {
 		tasks, err := s.store.ListTasksFiltered(p.Role, in.Direction, strings.TrimSpace(in.Status), strings.TrimSpace(in.Kind), in.Query, in.Limit)

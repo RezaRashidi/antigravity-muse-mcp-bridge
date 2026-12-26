@@ -381,7 +381,9 @@ func (m *Manager) handleUploadComplete(w http.ResponseWriter, r *http.Request, p
 	}
 
 	var actualSHA string
-	if len(u.SHAState) > 0 {
+	// Always re-hash files <= 64 MiB from disk on /complete to guarantee crash-consistent integrity;
+	// use incremental SHAState only for very large (>64 MiB) uploads.
+	if u.TotalSize > 64<<20 && len(u.SHAState) > 0 {
 		h := sha256.New()
 		if bu, ok := h.(encoding.BinaryUnmarshaler); ok && bu.UnmarshalBinary(u.SHAState) == nil {
 			actualSHA = hex.EncodeToString(h.Sum(nil))

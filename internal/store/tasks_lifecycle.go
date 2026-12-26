@@ -38,16 +38,25 @@ func (s *Store) SetAgyConversationIfRunning(taskID string, runGen int, convID st
 
 // HeartbeatTask extends the lease on a running task without ever shortening an existing lease.
 func (s *Store) HeartbeatTask(taskID, actorRole, note string, leaseSec int) (*Task, error) {
+	return s.HeartbeatTaskOwned(taskID, actorRole, "", note, leaseSec)
+}
+
+// HeartbeatTaskOwned extends the lease on a running task, enforcing claimed_by ownership when workerID is provided.
+func (s *Store) HeartbeatTaskOwned(taskID, actorRole, workerID, note string, leaseSec int) (*Task, error) {
 	if leaseSec <= 0 {
 		leaseSec = 180
 	}
 	exp := time.Now().Add(time.Duration(leaseSec) * time.Second).Unix()
 	var res sql.Result
 	var err error
-	if actorRole == config.RoleAdmin {
+	switch {
+	case actorRole == config.RoleAdmin:
 		res, err = s.wdb.Exec(`UPDATE tasks SET lease_expires_at=MAX(lease_expires_at, ?), updated_at=? WHERE id=? AND status=?`,
 			exp, nowRFC3339(), taskID, StatusRunning)
-	} else {
+	case workerID != "" && actorRole == config.RoleMuse:
+		res, err = s.wdb.Exec(`UPDATE tasks SET lease_expires_at=MAX(lease_expires_at, ?), updated_at=? WHERE id=? AND to_role=? AND status=? AND (claimed_by='' OR claimed_by=?)`,
+			exp, nowRFC3339(), taskID, actorRole, StatusRunning, workerID)
+	default:
 		res, err = s.wdb.Exec(`UPDATE tasks SET lease_expires_at=MAX(lease_expires_at, ?), updated_at=? WHERE id=? AND to_role=? AND status=?`,
 			exp, nowRFC3339(), taskID, actorRole, StatusRunning)
 	}
@@ -58,7 +67,9 @@ func (s *Store) HeartbeatTask(taskID, actorRole, note string, leaseSec int) (*Ta
 		return nil, ErrInvalidTransition
 	}
 	if strings.TrimSpace(note) != "" {
-		_, _ = s.AddMessage(taskID, actorRole, note, nil)
+		// Insert progress note directly without failing the heartbeat if the user message cap is reached.
+		_, _ = s.wdb.Exec(`INSERT INTO task_messages (task_id, from_role, body, artifact_ids_json, created_at) VALUES (?, ?, ?, '[]', ?)`,
+			taskID, actorRole, strings.TrimSpace(note), nowRFC3339())
 	}
 	return s.GetTask(taskID)
 }
@@ -207,11 +218,12 @@ func (s *Store) DeliverResult(taskID, actorRole, status, summary string, artifac
 
 // DeliverResultWithChanged atomically finalizes a task and reports whether it transitioned from a non-terminal state.
 func (s *Store) DeliverResultWithChanged(taskID, actorRole, status, summary string, artifactIDs []string, gitBranch string, meta json.RawMessage) (*Task, bool, error) {
-	return s.DeliverResultFenced(taskID, actorRole, 0, status, summary, artifactIDs, gitBranch, meta)
+	return s.DeliverResultFenced(taskID, actorRole, 0, status, summary, artifactIDs, true, gitBranch, meta)
 }
 
-// DeliverResultFenced atomically finalizes a task with optional expectedRunGen fencing so stale sessions cannot deliver results.
-func (s *Store) DeliverResultFenced(taskID, actorRole string, expectedRunGen int, status, summary string, artifactIDs []string, gitBranch string, meta json.RawMessage) (*Task, bool, error) {
+// DeliverResultFenced atomically finalizes a task with optional expectedRunGen fencing and store-level
+// running-state + media-artifact guards (checked strictly after role ownership to avoid existence oracles).
+func (s *Store) DeliverResultFenced(taskID, actorRole string, expectedRunGen int, status, summary string, artifactIDs []string, noArtifact bool, gitBranch string, meta json.RawMessage) (*Task, bool, error) {
 	if status != StatusDone && status != StatusFailed {
 		return nil, false, fmt.Errorf("%w: status must be done or failed", ErrInvalidTransition)
 	}
@@ -239,6 +251,12 @@ func (s *Store) DeliverResultFenced(taskID, actorRole string, expectedRunGen int
 	}
 	if isTerminalStatus(t.Status) {
 		return t, false, nil
+	}
+	if actorRole != config.RoleAdmin && t.Status != StatusRunning {
+		return nil, false, ErrInvalidTransition
+	}
+	if status == StatusDone && len(artifactIDs) == 0 && !noArtifact && IsMediaKind(t.Kind) {
+		return nil, false, fmt.Errorf("media task (%s) cannot be marked done without artifact_ids; upload output via upload_artifact first or pass no_artifact=true explicitly", t.Kind)
 	}
 	arts := nonNilSlice(artifactIDs)
 	artJSON, _ := json.Marshal(arts)

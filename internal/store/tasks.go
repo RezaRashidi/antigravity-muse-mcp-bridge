@@ -32,11 +32,14 @@ func computeIdempHash(in CreateTaskInput, paramsStr string) string {
 	canonParams := canonicalJSONString(paramsStr)
 	arts := nonNilSlice(in.ArtifactIDs)
 	artJSON, _ := json.Marshal(arts)
-	_, _ = h.Write([]byte(
-		fmt.Sprintf("%s\x00%s\x00%d\x00%s\x00%s\x00%s\x00%s\x00%s\x00%s\x00%s\x00%s",
-			in.ToRole, in.Kind, in.Priority, in.DeadlineAt, in.ProjectKey,
-			in.GitBranch, in.Model, in.ParentTaskID, in.Prompt, canonParams, string(artJSON)),
-	))
+	// Preserve exact hash format for default priority + empty deadline so pre-v1.0.19 idempotency keys never break on upgrade.
+	base := in.ToRole + "\x00" + in.Kind + "\x00" + in.ProjectKey + "\x00" +
+		in.GitBranch + "\x00" + in.Model + "\x00" + in.ParentTaskID + "\x00" +
+		in.Prompt + "\x00" + canonParams + "\x00" + string(artJSON)
+	if (in.Priority != 0 && in.Priority != PriorityNormal) || in.DeadlineAt != "" {
+		base += fmt.Sprintf("\x00%d\x00%s", in.Priority, in.DeadlineAt)
+	}
+	_, _ = h.Write([]byte(base))
 	return hex.EncodeToString(h.Sum(nil))
 }
 
@@ -273,6 +276,9 @@ func (s *Store) claimQueuedInternal(toRole, workerID string, leaseSec int, exclu
 	defer func() { _ = tx.Rollback() }()
 
 	now := nowRFC3339()
+	// Enforce deadline_at: expire any overdue queued tasks before claiming.
+	_, _ = tx.Exec(`UPDATE tasks SET status=?, summary='task missed deadline before execution', error_msg='deadline_exceeded', updated_at=? WHERE to_role=? AND status=? AND deadline_at != '' AND deadline_at < ?`,
+		StatusFailed, now, toRole, StatusQueued, now)
 	if reclaimExpired {
 		if _, err := tx.Exec(`UPDATE tasks SET status=?, claimed_by='', lease_expires_at=0, agy_conversation_id='', updated_at=? WHERE to_role=? AND status=? AND lease_expires_at > 0 AND lease_expires_at <= ?`,
 			StatusQueued, now, toRole, StatusRunning, nowUnix); err != nil {
@@ -293,7 +299,8 @@ func (s *Store) claimQueuedInternal(toRole, workerID string, leaseSec int, exclu
 			args = append(args, eid)
 		}
 	}
-	query += ` ORDER BY priority DESC, CASE WHEN deadline_at='' THEN 1 ELSE 0 END, deadline_at ASC, created_at ASC LIMIT 1`
+	// Priority aging (+1 effective priority per 5 minutes waiting in queue) prevents urgent floods from starving normal tasks.
+	query += ` ORDER BY (priority + CAST(MAX(0, (julianday('now') - julianday(created_at)) * 288.0) AS INTEGER)) DESC, CASE WHEN deadline_at='' THEN 1 ELSE 0 END, deadline_at ASC, created_at ASC LIMIT 1`
 
 	var id string
 	err = tx.QueryRow(query, args...).Scan(&id)

@@ -939,4 +939,11 @@ func TestRound2SecurityAndReliabilityFixes(t *testing.T) {
 	if _, isErr := decodeToolResult(t, resTopics); isErr {
 		t.Fatal("list_topics should succeed for muse role")
 	}
+
+	// 12. Upgrade compat: legacy signing_key_id / previous_signing_key_id keys still load with DisallowUnknownFields.
+	compatPath := filepath.Join(t.TempDir(), "compat.json")
+	_ = os.WriteFile(compatPath, []byte(`{"public_url":"http://127.0.0.1:43100","signing_key_id":"k1","previous_signing_key_id":"k0"}`), 0o600)
+	if _, err := config.LoadRaw(compatPath); err != nil {
+		t.Fatalf("legacy signing_key_id config must load without error: %v", err)
+	}
 }

@@ -79,15 +79,15 @@ func (m *Manager) cfgNow() *config.Config {
 	return m.cfgPtr.Load()
 }
 
-// UpdateConfig atomically swaps the live runtime configuration snapshot and ensures storage subdirs exist.
+// UpdateConfig swaps runtime config while keeping ArtifactDir pinned after startup.
 func (m *Manager) UpdateConfig(cfg *config.Config) {
 	if cfg == nil {
 		return
 	}
-	old := m.cfgPtr.Load()
-	if old == nil || old.ArtifactDir != cfg.ArtifactDir {
-		_ = os.MkdirAll(filepath.Join(cfg.ArtifactDir, "files"), 0o700)
-		_ = os.MkdirAll(filepath.Join(cfg.ArtifactDir, "tmp"), 0o700)
+	if old := m.cfgPtr.Load(); old != nil && old.ArtifactDir != "" && cfg.ArtifactDir != old.ArtifactDir {
+		cp := *cfg
+		cp.ArtifactDir = old.ArtifactDir
+		cfg = &cp
 	}
 	m.cfgPtr.Store(cfg)
 }

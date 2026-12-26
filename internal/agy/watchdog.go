@@ -234,7 +234,16 @@ func (b *Bridge) watchRunning(ctx context.Context) {
 		if fallback == "" {
 			fallback = "Antigravity conversation finished without explicit deliver_result."
 		}
-		delivered, _ := b.store.DeliverResultIfRunning(t.ID, t.RunGen, store.StatusDone, fallback)
+		fallbackStatus := store.StatusDone
+		if store.IsMediaKind(t.Kind) {
+			fallbackStatus = store.StatusFailed
+			if fallback == "Antigravity conversation finished without explicit deliver_result." {
+				fallback = "Antigravity media task finished without deliver_result or artifact."
+			} else {
+				fallback = "media task finished without deliver_result/artifact: " + fallback
+			}
+		}
+		delivered, _ := b.store.DeliverResultIfRunning(t.ID, t.RunGen, fallbackStatus, fallback)
 		if delivered {
 			if b.guard != nil {
 				b.guard.InvalidateTaskCache(t.ID)
