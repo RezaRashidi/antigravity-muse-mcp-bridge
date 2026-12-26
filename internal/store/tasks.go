@@ -342,7 +342,7 @@ func (s *Store) ClaimNextQueuedTaskExcluding(toRole, workerID string, leaseSec i
 			capped = capped[:256]
 		}
 		ph := strings.TrimRight(strings.Repeat("?,", len(capped)), ",")
-		query += ` AND id NOT IN (` + ph + `)`
+		query += ` AND id NOT IN (` + ph + `)` // #nosec G202 -- placeholder string contains only "?,..." tokens; values are bound parameters.
 		for _, eid := range capped {
 			args = append(args, eid)
 		}

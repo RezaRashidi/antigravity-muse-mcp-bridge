@@ -76,8 +76,10 @@ func (m *Manager) ReapOnce() {
 			kept = append(kept, a)
 		}
 		var availBytes uint64
+		var minFree uint64
 		haveAvail := false
 		if cfg.MinFreeDiskBytes > 0 && runtime.GOOS != "windows" {
+			minFree = uint64(cfg.MinFreeDiskBytes) // #nosec G115 -- guarded by > 0 above
 			if av, aErr := availableDiskBytes(cfg.ArtifactDir); aErr == nil && av > 0 {
 				availBytes = av
 				haveAvail = true
@@ -85,7 +87,7 @@ func (m *Manager) ReapOnce() {
 		}
 		for _, a := range kept {
 			overCap := cfg.MaxArtifactDiskBytes > 0 && totalBytes > cfg.MaxArtifactDiskBytes
-			lowDisk := haveAvail && availBytes < uint64(cfg.MinFreeDiskBytes)
+			lowDisk := haveAvail && availBytes < minFree
 			if !overCap && !lowDisk {
 				break
 			}
