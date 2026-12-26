@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"agy-muse-mcp/internal/auth"
+	"agy-muse-mcp/internal/config"
 	"agy-muse-mcp/internal/store"
 )
 
