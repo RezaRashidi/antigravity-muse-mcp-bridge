@@ -941,7 +941,27 @@ func TestRound2SecurityAndReliabilityFixes(t *testing.T) {
 		t.Fatal("list_topics should succeed for muse role")
 	}
 
-	// 12. Upgrade compat: legacy signing_key_id / previous_signing_key_id keys still load with DisallowUnknownFields.
+	// 12. Valid Mcp-Session-Id from initialize MUST work on subsequent tools/call (stateless SDK must not return 404 session not found).
+	initResp, _ := h.callMCP(t, h.agyToken, "", "", map[string]any{
+		"jsonrpc": "2.0", "id": 233, "method": "initialize",
+		"params": map[string]any{"protocolVersion": "2025-03-26", "clientInfo": map[string]any{"name": "agy-test", "version": "1.0"}},
+	})
+	agySID := initResp.Header.Get("Mcp-Session-Id")
+	if agySID == "" {
+		t.Fatal("expected Mcp-Session-Id from initialize")
+	}
+	toolResp, toolBody := h.callMCP(t, h.agyToken, agySID, "", map[string]any{
+		"jsonrpc": "2.0", "id": 234, "method": "tools/call",
+		"params": map[string]any{"name": "list_topics", "arguments": map[string]any{"limit": 5}},
+	})
+	if toolResp.StatusCode != http.StatusOK {
+		t.Fatalf("tools/call with valid Mcp-Session-Id failed: HTTP %d body=%v", toolResp.StatusCode, toolBody)
+	}
+	if _, isErr := decodeToolResult(t, toolBody); isErr {
+		t.Fatalf("tools/call with valid Mcp-Session-Id returned tool error: %v", toolBody)
+	}
+
+	// 13. Upgrade compat: legacy signing_key_id / previous_signing_key_id keys still load with DisallowUnknownFields.
 	compatPath := filepath.Join(t.TempDir(), "compat.json")
 	_ = os.WriteFile(compatPath, []byte(`{"public_url":"http://127.0.0.1:43100","signing_key_id":"k1","previous_signing_key_id":"k0"}`), 0o600)
 	if _, err := config.LoadRaw(compatPath); err != nil {

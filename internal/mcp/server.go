@@ -360,6 +360,8 @@ func (s *Server) handleMCP(w http.ResponseWriter, r *http.Request) {
 	}
 
 	r2 := r.Clone(context.WithValue(context.WithValue(r.Context(), ctxKeyPrincipal, p), ctxKeyClientIP, ip))
+	// Strip Mcp-Session-Id after our own HMAC+revocation validation so the Stateless SDK handler does not reject it with 404 "session not found".
+	r2.Header.Del("Mcp-Session-Id")
 	r2.Body = &releaseOnEOFBody{r: bytes.NewReader(raw)}
 	r2.ContentLength = int64(len(raw))
 	raw = nil
