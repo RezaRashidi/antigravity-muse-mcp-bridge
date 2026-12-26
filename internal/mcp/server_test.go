@@ -45,6 +45,7 @@ func newTestHarness(t *testing.T) *testHarness {
 	cfg.ArtifactDir = filepath.Join(dir, "artifacts")
 	cfg.AntigravityHome = filepath.Join(dir, "agy")
 	cfg.SigningSecret = config.RandomHex(32)
+	cfg.DefaultProjectKey = "demo"
 	cfg.AllowedProjects = map[string]config.ProjectTarget{
 		"demo": {ProjectID: "proj-1", EnvironmentID: "env-1"},
 	}
@@ -692,8 +693,10 @@ func TestUploadArtifactToolAndSecurityBoundaries(t *testing.T) {
 		"jsonrpc": "2.0", "id": 51, "method": "tools/call",
 		"params": map[string]any{"name": "upload_artifact", "arguments": map[string]any{"local_path": "/etc/passwd"}},
 	})
-	if _, errFlag := decodeToolResult(t, musCall); !errFlag {
-		t.Fatalf("muse must not be able to call upload_artifact")
+	if musCall["error"] == nil {
+		if _, errFlag := decodeToolResult(t, musCall); !errFlag {
+			t.Fatalf("muse must not be able to call upload_artifact")
+		}
 	}
 
 	// 2. Prepare valid file inside brain/ + forbidden secret + symlink escape + transcript
@@ -714,11 +717,14 @@ func TestUploadArtifactToolAndSecurityBoundaries(t *testing.T) {
 	htmlPath := filepath.Join(brainDir, "xss.txt")
 	_ = os.WriteFile(htmlPath, []byte("<html><script>alert(1)</script></html>"), 0o600)
 
-	// 3. Antigravity uploads valid generated image for its scoped conversation task -> succeeds + signed URL downloadable
+	// 3. Antigravity uploads valid generated image for its scoped active running task -> succeeds + signed URL downloadable
 	tkUp, _, err := h.store.CreateTask(store.CreateTaskInput{
 		FromRole: config.RoleMuse, ToRole: config.RoleAntigravity, Kind: "media_task", Prompt: "generate dog",
 	})
 	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := h.store.ClaimNextQueuedTask(config.RoleAntigravity, "agy-bridge", 180); err != nil {
 		t.Fatal(err)
 	}
 	if err := h.store.SetAgyConversation(tkUp.ID, "conv-1"); err != nil {

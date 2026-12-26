@@ -26,9 +26,9 @@ jobs:
     permissions:
       contents: read
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
 
@@ -51,19 +51,33 @@ jobs:
       - name: Race tests
         run: go test -race -count=1 ./...
 
-  build-and-release:
+      - name: Vulnerability check
+        run: go run golang.org/x/vuln/cmd/govulncheck@latest ./...
+
+      - name: Static security scan (gosec)
+        run: |
+          VER="2.31.0"
+          BASE="https://github.com/securego/gosec/releases/download/v${VER}"
+          curl -fsSL --proto '=https' --proto-redir '=https' --tlsv1.2 -o /tmp/gosec.tar.gz "${BASE}/gosec_${VER}_linux_amd64.tar.gz"
+          curl -fsSL --proto '=https' --proto-redir '=https' --tlsv1.2 -o /tmp/gosec_checksums.txt "${BASE}/gosec_${VER}_checksums.txt"
+          exp=$(awk -v f="gosec_${VER}_linux_amd64.tar.gz" '$2 == f {print $1}' /tmp/gosec_checksums.txt)
+          act=$(sha256sum /tmp/gosec.tar.gz | awk '{print $1}')
+          test -n "$exp" && test "$exp" = "$act"
+          tar -C /tmp -xzf /tmp/gosec.tar.gz gosec
+          /tmp/gosec -quiet -exclude=G104,G202,G304,G402,G703 ./...
+
+  version:
     needs: verify
     runs-on: ubuntu-latest
     permissions:
-      contents: write
+      contents: read
+    outputs:
+      tag: ${{ steps.ver.outputs.tag }}
+      version: ${{ steps.ver.outputs.version }}
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
-
-      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
-        with:
-          go-version-file: go.mod
 
       - name: Compute next release version
         id: ver
@@ -94,24 +108,82 @@ jobs:
           echo "version=${VER}" >> "$GITHUB_OUTPUT"
           echo "Computed release: ${TAG}"
 
-      - name: Build cross-platform release binaries
+  build:
+    needs: version
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - goos: linux
+            goarch: amd64
+            ext: ""
+          - goos: linux
+            goarch: arm64
+            ext: ""
+          - goos: windows
+            goarch: amd64
+            ext: ".exe"
+          - goos: windows
+            goarch: arm64
+            ext: ".exe"
+          - goos: darwin
+            goarch: amd64
+            ext: ""
+          - goos: darwin
+            goarch: arm64
+            ext: ""
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+
+      - name: Build ${{ matrix.goos }}/${{ matrix.goarch }}
         env:
-          VER: ${{ steps.ver.outputs.version }}
+          VER: ${{ needs.version.outputs.version }}
+          GOOS: ${{ matrix.goos }}
+          GOARCH: ${{ matrix.goarch }}
+          EXT: ${{ matrix.ext }}
         run: |
           mkdir -p dist
+          OUT="dist/agy-muse-mcp-${GOOS}-${GOARCH}${EXT}"
           LDFLAGS="-s -w -X agy-muse-mcp/internal/config.Version=${VER}"
-          CGO_ENABLED=0 GOOS=linux   GOARCH=amd64 go build -trimpath -ldflags="$LDFLAGS" -o dist/agy-muse-mcp-linux-amd64 ./cmd/agy-muse-mcp
-          CGO_ENABLED=0 GOOS=linux   GOARCH=arm64 go build -trimpath -ldflags="$LDFLAGS" -o dist/agy-muse-mcp-linux-arm64 ./cmd/agy-muse-mcp
-          CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -trimpath -ldflags="$LDFLAGS" -o dist/agy-muse-mcp-windows-amd64.exe ./cmd/agy-muse-mcp
-          CGO_ENABLED=0 GOOS=windows GOARCH=arm64 go build -trimpath -ldflags="$LDFLAGS" -o dist/agy-muse-mcp-windows-arm64.exe ./cmd/agy-muse-mcp
-          CGO_ENABLED=0 GOOS=darwin  GOARCH=amd64 go build -trimpath -ldflags="$LDFLAGS" -o dist/agy-muse-mcp-darwin-amd64 ./cmd/agy-muse-mcp
-          CGO_ENABLED=0 GOOS=darwin  GOARCH=arm64 go build -trimpath -ldflags="$LDFLAGS" -o dist/agy-muse-mcp-darwin-arm64 ./cmd/agy-muse-mcp
-          (cd dist && sha256sum agy-muse-mcp-* > checksums.txt && cat checksums.txt)
+          CGO_ENABLED=0 go build -trimpath -ldflags="$LDFLAGS" -o "$OUT" ./cmd/agy-muse-mcp
+          go version -m "$OUT" > "dist/sbom-${GOOS}-${GOARCH}.txt"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: build-${{ matrix.goos }}-${{ matrix.goarch }}
+          path: dist/*
+          if-no-files-found: error
+
+  publish:
+    needs: [version, build]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Generate checksums
+        run: |
+          (cd dist && sha256sum agy-muse-mcp-* sbom-*.txt > checksums.txt && cat checksums.txt)
 
       - name: Create git tag (when not triggered by tag push)
         if: "!startsWith(github.ref, 'refs/tags/')"
         env:
-          TAG: ${{ steps.ver.outputs.tag }}
+          TAG: ${{ needs.version.outputs.tag }}
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
@@ -119,10 +191,10 @@ jobs:
           git push origin "$TAG"
 
       - name: Publish GitHub Release
-        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
+        uses: softprops/action-gh-release@4b16ca36ffa01f3b44351ceb81325d21f48602d5 # v3.1.1
         with:
-          tag_name: ${{ steps.ver.outputs.tag }}
-          name: ${{ steps.ver.outputs.tag }}
+          tag_name: ${{ needs.version.outputs.tag }}
+          name: ${{ needs.version.outputs.tag }}
           generate_release_notes: true
           make_latest: "true"
           files: dist/*

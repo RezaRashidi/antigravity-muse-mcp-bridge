@@ -1,26 +1,27 @@
 package mcp
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
-	"net/http"
 	"strings"
 	"time"
 
-	"agy-muse-mcp/internal/auth"
+	sdkmcp "github.com/modelcontextprotocol/go-sdk/mcp"
+
 	"agy-muse-mcp/internal/config"
 	"agy-muse-mcp/internal/store"
 )
 
-func (s *Server) toolWaitForTask(w http.ResponseWriter, r *http.Request, p auth.Principal, ip string, id json.RawMessage, raw json.RawMessage) {
+func (s *Server) toolWaitForTask(ctx context.Context, req *sdkmcp.CallToolRequest) (*sdkmcp.CallToolResult, error) {
+	meta := metaFromCtx(ctx)
+	p, ip := meta.p, meta.ip
 	if p.Role != config.RoleMuse && p.Role != config.RoleAdmin {
-		writeToolErr(w, id, "wait_for_task is restricted to muse role")
-		return
+		return toolErr("wait_for_task is restricted to muse role")
 	}
 	release, ok := s.guard.AcquireWaitSlot(p.TokenID, 3)
 	if !ok {
-		writeToolErr(w, id, "too many concurrent wait_for_task connections (max 3)")
-		return
+		return toolErr("too many concurrent wait_for_task connections (max 3)")
 	}
 	defer release()
 
@@ -28,7 +29,7 @@ func (s *Server) toolWaitForTask(w http.ResponseWriter, r *http.Request, p auth.
 		TimeoutSec int `json:"timeout_sec"`
 		LeaseSec   int `json:"lease_sec"`
 	}
-	_ = json.Unmarshal(raw, &in)
+	_ = json.Unmarshal(req.Params.Arguments, &in)
 	if in.TimeoutSec <= 0 {
 		in.TimeoutSec = 25
 	} else if in.TimeoutSec > 25 {
@@ -42,7 +43,6 @@ func (s *Server) toolWaitForTask(w http.ResponseWriter, r *http.Request, p auth.
 
 	deadline := time.NewTimer(time.Duration(in.TimeoutSec) * time.Second)
 	defer deadline.Stop()
-	// Periodic fallback poll wakes Muse even if a separate CLI process (e.g. `approve`) queued a task.
 	extPoll := time.NewTicker(3 * time.Second)
 	defer extPoll.Stop()
 	ch, unsub := s.store.Subscribe(config.RoleMuse)
@@ -51,23 +51,20 @@ func (s *Server) toolWaitForTask(w http.ResponseWriter, r *http.Request, p auth.
 	for {
 		t, err := s.store.ClaimNextQueuedTask(config.RoleMuse, p.TokenID, in.LeaseSec)
 		if err != nil {
-			writeToolErr(w, id, err.Error())
-			return
+			return toolErr(err.Error())
 		}
 		if t != nil {
 			s.store.LogAudit(p.Role, p.TokenID, ip, "claim_task", t.ID, "ok", t.Kind)
-			writeToolOK(w, id, map[string]any{
+			return toolOK(map[string]any{
 				"task":      t,
 				"artifacts": s.art.ResolveViews(t.ArtifactIDs, p.Role),
 			})
-			return
 		}
 		select {
-		case <-r.Context().Done():
-			return
+		case <-ctx.Done():
+			return toolOK(map[string]any{"task": nil})
 		case <-deadline.C:
-			writeToolOK(w, id, map[string]any{"task": nil})
-			return
+			return toolOK(map[string]any{"task": nil})
 		case <-ch:
 		case <-extPoll.C:
 		}
@@ -99,47 +96,50 @@ func (s *Server) buildTaskPayload(t *store.Task, role string, extra map[string]a
 	return payload
 }
 
-func (s *Server) toolGetTask(w http.ResponseWriter, p auth.Principal, id json.RawMessage, raw json.RawMessage) {
+func (s *Server) toolGetTask(ctx context.Context, req *sdkmcp.CallToolRequest) (*sdkmcp.CallToolResult, error) {
+	p := metaFromCtx(ctx).p
 	var in struct {
 		TaskID string `json:"task_id"`
 	}
-	if err := json.Unmarshal(raw, &in); err != nil || strings.TrimSpace(in.TaskID) == "" {
-		writeToolErr(w, id, "task_id is required")
-		return
+	if err := json.Unmarshal(req.Params.Arguments, &in); err != nil || strings.TrimSpace(in.TaskID) == "" {
+		return toolErr("task_id is required")
 	}
-	t, err := s.store.GetTask(strings.TrimSpace(in.TaskID))
+	in.TaskID = strings.TrimSpace(in.TaskID)
+	if len(in.TaskID) > 128 {
+		return toolErr("task_id exceeds maximum length")
+	}
+	if !checkScopedTask(p, in.TaskID) {
+		return toolErr("task not found")
+	}
+	t, err := s.store.GetTask(in.TaskID)
 	if err != nil {
 		if errors.Is(err, store.ErrNotFound) {
-			writeToolErr(w, id, "task not found")
-			return
+			return toolErr("task not found")
 		}
-		writeToolErr(w, id, err.Error())
-		return
+		return toolErr(err.Error())
 	}
 	if p.Role != config.RoleAdmin && t.FromRole != p.Role && t.ToRole != p.Role {
-		writeToolErr(w, id, "task not found")
-		return
+		return toolErr("task not found")
 	}
-	writeToolOK(w, id, s.buildTaskPayload(t, p.Role, nil))
+	return toolOK(s.buildTaskPayload(t, p.Role, nil))
 }
 
 func isTaskResultReady(status string) bool {
 	return status == store.StatusDone || status == store.StatusFailed || status == store.StatusCanceled || status == store.StatusNeedsInput
 }
 
-func (s *Server) toolWaitTaskResult(w http.ResponseWriter, r *http.Request, p auth.Principal, id json.RawMessage, raw json.RawMessage) {
+func (s *Server) toolWaitTaskResult(ctx context.Context, req *sdkmcp.CallToolRequest) (*sdkmcp.CallToolResult, error) {
+	p := metaFromCtx(ctx).p
 	var in struct {
 		TaskID     string   `json:"task_id"`
 		TaskIDs    []string `json:"task_ids"`
 		TimeoutSec int      `json:"timeout_sec"`
 	}
-	if err := json.Unmarshal(raw, &in); err != nil {
-		writeToolErr(w, id, "invalid arguments: "+err.Error())
-		return
+	if err := json.Unmarshal(req.Params.Arguments, &in); err != nil {
+		return toolErr("invalid arguments: " + err.Error())
 	}
 	if len(in.TaskIDs) > 20 {
-		writeToolErr(w, id, "task_ids exceeds maximum of 20")
-		return
+		return toolErr("task_ids exceeds maximum of 20")
 	}
 	seen := map[string]bool{}
 	var ids []string
@@ -148,23 +148,28 @@ func (s *Server) toolWaitTaskResult(w http.ResponseWriter, r *http.Request, p au
 		if v == "" || seen[v] {
 			return true
 		}
-		if len(ids) >= 20 {
+		if len(v) > 128 || len(ids) >= 20 {
 			return false
 		}
 		seen[v] = true
 		ids = append(ids, v)
 		return true
 	}
-	addID(in.TaskID)
+	if !addID(in.TaskID) {
+		return toolErr("invalid task_id length")
+	}
 	for _, tid := range in.TaskIDs {
 		if !addID(tid) {
-			writeToolErr(w, id, "total watched tasks exceeds maximum of 20")
-			return
+			return toolErr("total watched tasks exceeds maximum of 20")
 		}
 	}
 	if len(ids) == 0 {
-		writeToolErr(w, id, "task_id or task_ids is required")
-		return
+		return toolErr("task_id or task_ids is required")
+	}
+	for _, tid := range ids {
+		if !checkScopedTask(p, tid) {
+			return toolErr("task not found")
+		}
 	}
 	if in.TimeoutSec <= 0 {
 		in.TimeoutSec = 25
@@ -173,8 +178,7 @@ func (s *Server) toolWaitTaskResult(w http.ResponseWriter, r *http.Request, p au
 	}
 	release, ok := s.guard.AcquireWaitSlot(p.TokenID+":res", 5)
 	if !ok {
-		writeToolErr(w, id, "too many concurrent wait_task_result connections (max 5)")
-		return
+		return toolErr("too many concurrent wait_task_result connections (max 5)")
 	}
 	defer release()
 
@@ -187,7 +191,6 @@ func (s *Server) toolWaitTaskResult(w http.ResponseWriter, r *http.Request, p au
 
 	deadline := time.NewTimer(time.Duration(in.TimeoutSec) * time.Second)
 	defer deadline.Stop()
-	// Periodic fallback poll wakes waiters if an out-of-process CLI command (`approve --deny`) updated the DB.
 	extPoll := time.NewTicker(3 * time.Second)
 	defer extPoll.Stop()
 
@@ -214,51 +217,49 @@ func (s *Server) toolWaitTaskResult(w http.ResponseWriter, r *http.Request, p au
 	for {
 		ready, errMsg := checkReady()
 		if errMsg != "" {
-			writeToolErr(w, id, errMsg)
-			return
+			return toolErr(errMsg)
 		}
 		if ready != nil {
-			writeToolOK(w, id, s.buildTaskPayload(ready, p.Role, map[string]any{"timed_out": false}))
-			return
+			return toolOK(s.buildTaskPayload(ready, p.Role, map[string]any{"timed_out": false}))
 		}
 		select {
-		case <-r.Context().Done():
-			return
+		case <-ctx.Done():
+			return toolOK(map[string]any{"task": nil, "pending_task_ids": ids, "timed_out": true})
 		case <-deadline.C:
 			if ready, errMsg := checkReady(); errMsg == "" && ready != nil {
-				writeToolOK(w, id, s.buildTaskPayload(ready, p.Role, map[string]any{"timed_out": false}))
-				return
+				return toolOK(s.buildTaskPayload(ready, p.Role, map[string]any{"timed_out": false}))
 			}
 			if len(ids) == 1 {
 				if fresh, gErr := s.store.GetTask(ids[0]); gErr == nil {
-					writeToolOK(w, id, s.buildTaskPayload(fresh, p.Role, map[string]any{"timed_out": !isTaskResultReady(fresh.Status)}))
-					return
+					return toolOK(s.buildTaskPayload(fresh, p.Role, map[string]any{"timed_out": !isTaskResultReady(fresh.Status)}))
 				}
 			}
-			writeToolOK(w, id, map[string]any{
+			return toolOK(map[string]any{
 				"task":             nil,
 				"pending_task_ids": ids,
 				"timed_out":        true,
 			})
-			return
 		case <-ch:
 		case <-extPoll.C:
 		}
 	}
 }
 
-func (s *Server) toolListTasks(w http.ResponseWriter, p auth.Principal, id json.RawMessage, raw json.RawMessage) {
+func (s *Server) toolListTasks(ctx context.Context, req *sdkmcp.CallToolRequest) (*sdkmcp.CallToolResult, error) {
+	p := metaFromCtx(ctx).p
+	if p.ScopedTaskID != "" {
+		return toolErr("task-scoped token cannot list tasks")
+	}
 	var in struct {
 		Direction string `json:"direction"`
 		Status    string `json:"status"`
 		Kind      string `json:"kind"`
 		Limit     int    `json:"limit"`
 	}
-	_ = json.Unmarshal(raw, &in)
+	_ = json.Unmarshal(req.Params.Arguments, &in)
 	tasks, err := s.store.ListTasksScoped(p.Role, in.Direction, strings.TrimSpace(in.Status), strings.TrimSpace(in.Kind), in.Limit)
 	if err != nil {
-		writeToolErr(w, id, err.Error())
-		return
+		return toolErr(err.Error())
 	}
-	writeToolOK(w, id, map[string]any{"tasks": tasks, "count": len(tasks)})
+	return toolOK(map[string]any{"tasks": tasks, "count": len(tasks)})
 }

@@ -1,5 +1,6 @@
-// Package mcp implements the Streamable HTTP MCP endpoint (POST /mcp) with protocol
-// negotiation (2025-11-25, 2025-06-18, 2025-03-26), principal-bound HMAC sessions, and RBAC.
+// Package mcp implements the Streamable HTTP MCP endpoint (POST /mcp) using the official
+// github.com/modelcontextprotocol/go-sdk/mcp server with protocol negotiation
+// (2025-11-25, 2025-06-18, 2025-03-26), principal-bound HMAC sessions, and RBAC.
 package mcp
 
 import (
@@ -17,6 +18,8 @@ import (
 	"sync"
 	"time"
 
+	sdkmcp "github.com/modelcontextprotocol/go-sdk/mcp"
+
 	"agy-muse-mcp/internal/agy"
 	"agy-muse-mcp/internal/artifacts"
 	"agy-muse-mcp/internal/auth"
@@ -24,41 +27,44 @@ import (
 	"agy-muse-mcp/internal/store"
 )
 
-var supportedProtocolVersions = map[string]bool{
-	"2025-11-25": true,
-	"2025-06-18": true,
-	"2025-03-26": true,
+var allowedProtocolVersions = []string{
+	"2025-11-25",
+	"2025-06-18",
+	"2025-03-26",
 }
 
+const sessionTTL = 24 * time.Hour
+
+type ctxKey int
+
 const (
-	defaultProtocolVersion = "2025-11-25"
-	sessionTTL             = 7 * 24 * time.Hour
+	ctxKeyPrincipal ctxKey = iota + 1
+	ctxKeyClientIP
 )
 
-// Server handles JSON-RPC 2.0 MCP requests over Streamable HTTP.
+type callMeta struct {
+	p  auth.Principal
+	ip string
+}
+
+func metaFromCtx(ctx context.Context) callMeta {
+	p, _ := ctx.Value(ctxKeyPrincipal).(auth.Principal)
+	ip, _ := ctx.Value(ctxKeyClientIP).(string)
+	return callMeta{p: p, ip: ip}
+}
+
+// Server handles JSON-RPC 2.0 MCP requests over Streamable HTTP backed by the official MCP Go SDK.
 type Server struct {
 	cfg     *config.Config
 	store   *store.Store
 	guard   *auth.Guard
 	art     *artifacts.Manager
 	agy     *agy.Bridge
+	servers map[string]*sdkmcp.Server
+	handler http.Handler
 	bgMu    sync.RWMutex
 	closing bool
 	bgWG    sync.WaitGroup
-}
-
-type rpcRequest struct {
-	JSONRPC string          `json:"jsonrpc"`
-	ID      json.RawMessage `json:"id,omitempty"`
-	Method  string          `json:"method"`
-	Params  json.RawMessage `json:"params,omitempty"`
-}
-
-type rpcResponse struct {
-	JSONRPC string          `json:"jsonrpc"`
-	ID      json.RawMessage `json:"id,omitempty"`
-	Result  any             `json:"result,omitempty"`
-	Error   *rpcError       `json:"error,omitempty"`
 }
 
 type rpcError struct {
@@ -66,14 +72,72 @@ type rpcError struct {
 	Message string `json:"message"`
 }
 
-// NewServer constructs an MCP Streamable HTTP server.
+type rpcErrorResp struct {
+	JSONRPC string          `json:"jsonrpc"`
+	ID      json.RawMessage `json:"id,omitempty"`
+	Error   *rpcError       `json:"error"`
+}
+
+// NewServer constructs an MCP Streamable HTTP server with immutable per-role SDK server instances.
 func NewServer(cfg *config.Config, st *store.Store, guard *auth.Guard, art *artifacts.Manager, bridge *agy.Bridge) *Server {
-	return &Server{
-		cfg:   cfg,
-		store: st,
-		guard: guard,
-		art:   art,
-		agy:   bridge,
+	s := &Server{
+		cfg:     cfg,
+		store:   st,
+		guard:   guard,
+		art:     art,
+		agy:     bridge,
+		servers: make(map[string]*sdkmcp.Server, 3),
+	}
+	for _, role := range []string{config.RoleMuse, config.RoleAntigravity, config.RoleAdmin} {
+		srv := sdkmcp.NewServer(&sdkmcp.Implementation{
+			Name:    "agy-muse-mcp",
+			Version: config.Version,
+		}, &sdkmcp.ServerOptions{
+			Instructions:              s.buildInstructions(role),
+			Capabilities:              &sdkmcp.ServerCapabilities{Tools: &sdkmcp.ToolCapabilities{ListChanged: false}},
+			SupportedProtocolVersions: allowedProtocolVersions,
+		})
+		s.registerToolsForRole(srv, role)
+		s.servers[role] = srv
+	}
+	s.handler = sdkmcp.NewStreamableHTTPHandler(func(r *http.Request) *sdkmcp.Server {
+		p, _ := r.Context().Value(ctxKeyPrincipal).(auth.Principal)
+		return s.servers[p.Role]
+	}, &sdkmcp.StreamableHTTPOptions{
+		Stateless:    true,
+		JSONResponse: true,
+		// Reverse-proxy deployments connect over loopback with public Host headers;
+		// Host/Origin/Sec-Fetch-Site validation is enforced strictly by auth.Guard before calling handler.
+		DisableLocalhostProtection: true,
+	})
+	return s
+}
+
+func (s *Server) registerToolsForRole(srv *sdkmcp.Server, role string) {
+	handlers := map[string]sdkmcp.ToolHandler{
+		"create_task":        s.toolCreateTask,
+		"get_task":           s.toolGetTask,
+		"wait_task_result":   s.toolWaitTaskResult,
+		"list_tasks":         s.toolListTasks,
+		"post_task_message":  s.toolPostMessage,
+		"request_input":      s.toolRequestInput,
+		"heartbeat_task":     s.toolHeartbeat,
+		"deliver_result":     s.toolDeliverResult,
+		"cancel_task":        s.toolCancelTask,
+		"upload_artifact":    s.toolUploadArtifact,
+		"wait_for_task":      s.toolWaitForTask,
+		"agy_generate_image": s.toolGenerateImage,
+	}
+	for _, def := range s.toolsForRole(role) {
+		h, ok := handlers[def.Name]
+		if !ok {
+			continue
+		}
+		srv.AddTool(&sdkmcp.Tool{
+			Name:        def.Name,
+			Description: def.Description,
+			InputSchema: def.InputSchema,
+		}, h)
 	}
 }
 
@@ -152,7 +216,7 @@ func (s *Server) handleMCP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if r.Method == http.MethodDelete {
-		if !s.guard.AllowRate(p.TokenID, "mcp_del", 20, 30) {
+		if !s.guard.AllowRate(p.TokenID, "mcp_del", 10, 10) {
 			writeRPCErrorHTTP(w, http.StatusTooManyRequests, nil, -32002, "session revoke rate limit exceeded")
 			return
 		}
@@ -178,9 +242,18 @@ func (s *Server) handleMCP(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Mcp-Session-Id", sid)
 	}
 
-	var req rpcRequest
-	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, 2<<20))
-	if err := dec.Decode(&req); err != nil {
+	raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 2<<20))
+	if err != nil {
+		writeRPCErrorHTTP(w, http.StatusBadRequest, nil, -32700, "parse error: "+err.Error())
+		return
+	}
+	var env struct {
+		ID      json.RawMessage `json:"id"`
+		JSONRPC string          `json:"jsonrpc"`
+		Method  string          `json:"method"`
+	}
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	if err := dec.Decode(&env); err != nil {
 		writeRPCErrorHTTP(w, http.StatusBadRequest, nil, -32700, "parse error: "+err.Error())
 		return
 	}
@@ -189,62 +262,31 @@ func (s *Server) handleMCP(w http.ResponseWriter, r *http.Request) {
 		writeRPCErrorHTTP(w, http.StatusBadRequest, nil, -32700, "parse error: unexpected trailing data")
 		return
 	}
-	if req.JSONRPC != "" && req.JSONRPC != "2.0" {
-		writeRPCErrorHTTP(w, http.StatusBadRequest, req.ID, -32600, "jsonrpc must be 2.0")
+	if env.JSONRPC != "" && env.JSONRPC != "2.0" {
+		writeRPCErrorHTTP(w, http.StatusBadRequest, env.ID, -32600, "jsonrpc must be 2.0")
 		return
 	}
-
-	// JSON-RPC notification (no id) -> 202 Accepted per Streamable HTTP spec.
-	trimmedID := bytes.TrimSpace(req.ID)
-	if len(trimmedID) == 0 || bytes.Equal(trimmedID, []byte("null")) {
-		if strings.TrimSpace(req.Method) == "" {
-			writeRPCErrorHTTP(w, http.StatusBadRequest, nil, -32600, "method is required")
+	if env.Method == "initialize" {
+		if !s.guard.AllowRate(p.TokenID, "mcp_init", 10, 10) {
+			writeRPCErrorHTTP(w, http.StatusTooManyRequests, env.ID, -32002, "initialize rate limit exceeded")
 			return
 		}
-		w.WriteHeader(http.StatusAccepted)
-		return
+		w.Header().Set("Mcp-Session-Id", s.createSession(p))
 	}
 
-	switch req.Method {
-	case "initialize":
-		if !s.guard.AllowRate(p.TokenID, "mcp_init", 20, 30) {
-			writeRPCErrorHTTP(w, http.StatusTooManyRequests, req.ID, -32002, "initialize rate limit exceeded")
-			return
-		}
-		s.handleInitialize(w, p, req)
-	case "ping":
-		writeRPCResult(w, req.ID, map[string]any{})
-	case "tools/list":
-		writeRPCResult(w, req.ID, map[string]any{"tools": s.toolsForRole(p.Role)})
-	case "tools/call":
-		s.handleToolCall(w, r, p, req)
-	default:
-		writeRPCErrorHTTP(w, http.StatusOK, req.ID, -32601, "method not found: "+req.Method)
+	// Ensure JSON-only MCP clients (which omit text/event-stream in Accept) work seamlessly with go-sdk.
+	r2 := r.Clone(context.WithValue(context.WithValue(r.Context(), ctxKeyPrincipal, p), ctxKeyClientIP, ip))
+	r2.Body = io.NopCloser(bytes.NewReader(raw))
+	r2.ContentLength = int64(len(raw))
+	if r2.Header.Get("Content-Type") == "" {
+		r2.Header.Set("Content-Type", "application/json")
 	}
-}
-
-func (s *Server) handleInitialize(w http.ResponseWriter, p auth.Principal, req rpcRequest) {
-	var in struct {
-		ProtocolVersion string `json:"protocolVersion"`
+	accept := strings.ToLower(r2.Header.Get("Accept"))
+	if !strings.Contains(accept, "application/json") || !strings.Contains(accept, "text/event-stream") {
+		r2.Header.Set("Accept", "application/json, text/event-stream")
 	}
-	_ = json.Unmarshal(req.Params, &in)
-	ver := defaultProtocolVersion
-	if supportedProtocolVersions[strings.TrimSpace(in.ProtocolVersion)] {
-		ver = strings.TrimSpace(in.ProtocolVersion)
-	}
-	sid := s.createSession(p)
-	w.Header().Set("Mcp-Session-Id", sid)
-	writeRPCResult(w, req.ID, map[string]any{
-		"protocolVersion": ver,
-		"capabilities": map[string]any{
-			"tools": map[string]any{"listChanged": false},
-		},
-		"serverInfo": map[string]any{
-			"name":    "agy-muse-mcp",
-			"version": config.Version,
-		},
-		"instructions": s.buildInstructions(p.Role),
-	})
+	w.Header().Set("Cache-Control", "no-store")
+	s.handler.ServeHTTP(w, r2)
 }
 
 // createSession issues a stateless HMAC-SHA256 session ID bound to TokenID and SigningSecret
@@ -268,7 +310,6 @@ func (s *Server) validateSession(sid, tokenID string) bool {
 }
 
 func (s *Server) validateSessionExp(sid, tokenID string) (int64, bool) {
-	// Validate format, expiration, and HMAC in CPU before checking revocation set.
 	parts := strings.Split(sid, "_")
 	if len(parts) != 4 || parts[0] != "ses" {
 		return 0, false
@@ -296,37 +337,34 @@ func (s *Server) deleteSession(sid, tokenID string) error {
 	return s.store.RevokeSession(sid, expUnix)
 }
 
-func writeRPCResult(w http.ResponseWriter, id json.RawMessage, result any) {
-	w.Header().Set("Content-Type", "application/json")
-	w.Header().Set("Cache-Control", "no-store")
-	w.WriteHeader(http.StatusOK)
-	_ = json.NewEncoder(w).Encode(rpcResponse{JSONRPC: "2.0", ID: id, Result: result})
-}
-
 func writeRPCErrorHTTP(w http.ResponseWriter, httpStatus int, id json.RawMessage, code int, msg string) {
 	w.Header().Set("Content-Type", "application/json")
 	w.Header().Set("Cache-Control", "no-store")
 	w.WriteHeader(httpStatus)
-	_ = json.NewEncoder(w).Encode(rpcResponse{
+	_ = json.NewEncoder(w).Encode(rpcErrorResp{
 		JSONRPC: "2.0",
 		ID:      id,
 		Error:   &rpcError{Code: code, Message: msg},
 	})
 }
 
-func writeToolOK(w http.ResponseWriter, id json.RawMessage, payload any) {
+func toolOK(payload any) (*sdkmcp.CallToolResult, error) {
 	raw, _ := json.Marshal(payload)
-	writeRPCResult(w, id, map[string]any{
-		"content":           []map[string]any{{"type": "text", "text": string(raw)}},
-		"structuredContent": payload,
-		"isError":           false,
-	})
+	return &sdkmcp.CallToolResult{
+		Content:           []sdkmcp.Content{&sdkmcp.TextContent{Text: string(raw)}},
+		StructuredContent: payload,
+		IsError:           false,
+	}, nil
 }
 
-func writeToolErr(w http.ResponseWriter, id json.RawMessage, msg string) {
+func toolErr(msg string) (*sdkmcp.CallToolResult, error) {
 	raw, _ := json.Marshal(map[string]any{"error": msg})
-	writeRPCResult(w, id, map[string]any{
-		"content": []map[string]any{{"type": "text", "text": string(raw)}},
-		"isError": true,
-	})
+	return &sdkmcp.CallToolResult{
+		Content: []sdkmcp.Content{&sdkmcp.TextContent{Text: string(raw)}},
+		IsError: true,
+	}, nil
+}
+
+func checkScopedTask(p auth.Principal, taskID string) bool {
+	return p.ScopedTaskID == "" || p.ScopedTaskID == taskID
 }

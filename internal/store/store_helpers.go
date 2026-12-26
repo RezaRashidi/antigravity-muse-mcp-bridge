@@ -170,8 +170,13 @@ func (s *Store) CanRoleAccessArtifact(a *Artifact, role string) bool {
 	return err == nil && ok == 1
 }
 
-// CheckArtifactsAccess verifies in batched indexed queries that role can access every artifact in ids.
+// CheckArtifactsAccess verifies in batched indexed queries that every artifact exists and role can access it.
 func (s *Store) CheckArtifactsAccess(arts map[string]*Artifact, ids []string, role string) error {
+	for _, id := range ids {
+		if arts[id] == nil {
+			return fmt.Errorf("artifact %q not found", id)
+		}
+	}
 	if role == config.RoleAdmin {
 		return nil
 	}
@@ -179,9 +184,6 @@ func (s *Store) CheckArtifactsAccess(arts map[string]*Artifact, ids []string, ro
 	taskChecks := map[string][]string{}
 	for _, id := range ids {
 		a := arts[id]
-		if a == nil {
-			return fmt.Errorf("artifact %q not found", id)
-		}
 		if a.OwnerRole == role {
 			continue
 		}

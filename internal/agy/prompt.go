@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"regexp"
 	"strings"
+	"time"
 
 	"agy-muse-mcp/internal/config"
 	"agy-muse-mcp/internal/store"
@@ -47,6 +48,12 @@ func (b *Bridge) buildSafePrompt(t *store.Task) string {
 	sb.WriteString("6. When finished, ALWAYS call deliver_result(task_id=\"" + t.ID + "\", status=\"done\"|\"failed\", summary=\"...\", artifact_ids=[\"<artifact_id>\"]) on muse_bridge.\n\n")
 	if t.HumanApproved != nil && *t.HumanApproved {
 		sb.WriteString("OPERATOR APPROVAL STATUS: Human operator explicitly APPROVED resuming this task via local CLI.\n\n")
+	}
+	if b.cfg.RequireEphemeralTaskTokens && b.guard != nil {
+		ttl := time.Duration(max(b.cfg.MaxTaskTotalMin, 30)) * time.Minute
+		if tok := b.guard.MintTaskToken(t.ID, ttl); tok != "" {
+			sb.WriteString("EPHEMERAL TASK TOKEN (scoped strictly to " + t.ID + ", expires in " + ttl.String() + "): " + tok + "\n\n")
+		}
 	}
 
 	msgs, _ := b.store.ListMessages(t.ID)

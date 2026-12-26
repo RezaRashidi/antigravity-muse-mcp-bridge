@@ -31,6 +31,8 @@ RestrictRealtime=true
 RestrictSUIDSGID=true
 CapabilityBoundingSet=
 RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+# Optional systemd secret storage (overrides signing_secret in config.json):
+# LoadCredential=signing_secret:/etc/agy-muse-mcp/signing_secret
 ReadOnlyPaths=/etc/agy-muse-mcp
 ReadWritePaths=/var/lib/agy-muse-mcp
 

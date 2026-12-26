@@ -10,9 +10,9 @@ jobs:
   verify:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
 
@@ -34,3 +34,18 @@ jobs:
 
       - name: Race tests
         run: go test -race -count=1 ./...
+
+      - name: Vulnerability check
+        run: go run golang.org/x/vuln/cmd/govulncheck@latest ./...
+
+      - name: Static security scan (gosec)
+        run: |
+          VER="2.31.0"
+          BASE="https://github.com/securego/gosec/releases/download/v${VER}"
+          curl -fsSL --proto '=https' --proto-redir '=https' --tlsv1.2 -o /tmp/gosec.tar.gz "${BASE}/gosec_${VER}_linux_amd64.tar.gz"
+          curl -fsSL --proto '=https' --proto-redir '=https' --tlsv1.2 -o /tmp/gosec_checksums.txt "${BASE}/gosec_${VER}_checksums.txt"
+          exp=$(awk -v f="gosec_${VER}_linux_amd64.tar.gz" '$2 == f {print $1}' /tmp/gosec_checksums.txt)
+          act=$(sha256sum /tmp/gosec.tar.gz | awk '{print $1}')
+          test -n "$exp" && test "$exp" = "$act"
+          tar -C /tmp -xzf /tmp/gosec.tar.gz gosec
+          /tmp/gosec -quiet -exclude=G104,G202,G304,G402,G703 ./...

@@ -2,7 +2,9 @@ package mcp
 
 import (
 	"bytes"
+	"database/sql"
 	"encoding/json"
+	"fmt"
 	"io"
 	"mime/multipart"
 	"net/http"
@@ -221,6 +223,9 @@ func TestUploadArtifactTaskConversationConfinement(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if _, err := h.store.ClaimNextQueuedTask(config.RoleAntigravity, "agy-bridge", 180); err != nil {
+		t.Fatal(err)
+	}
 	if err := h.store.SetAgyConversation(tk.ID, "conv-owned"); err != nil {
 		t.Fatal(err)
 	}
@@ -251,6 +256,18 @@ func TestUploadArtifactTaskConversationConfinement(t *testing.T) {
 	})
 	if _, isErr := decodeToolResult(t, badRes); !isErr {
 		t.Fatalf("cross-conversation upload_artifact must be rejected")
+	}
+
+	// Once task finishes (done), historical conversation files MUST no longer be uploadable.
+	if _, err := h.store.DeliverResult(tk.ID, config.RoleAntigravity, store.StatusDone, "done", nil, "", nil); err != nil {
+		t.Fatal(err)
+	}
+	_, doneRes := h.callMCP(t, h.agyToken, "", "", map[string]any{
+		"jsonrpc": "2.0", "id": 3, "method": "tools/call",
+		"params": map[string]any{"name": "upload_artifact", "arguments": map[string]any{"local_path": ownedFile, "task_id": tk.ID}},
+	})
+	if _, isErr := decodeToolResult(t, doneRes); !isErr {
+		t.Fatalf("completed task upload_artifact must be rejected to prevent historical brain exfiltration")
 	}
 }
 
@@ -529,5 +546,286 @@ func TestAuditSecurityAndPerformanceHardening(t *testing.T) {
 	}
 	if !foundTo {
 		t.Fatal("admin create_task schema missing 'to' property")
+	}
+}
+
+func TestRound2SecurityAndReliabilityFixes(t *testing.T) {
+	h := newTestHarness(t)
+
+	// 1. Host filesystem existence & symlink-target oracle closed in upload_artifact.
+	tkRun, _, err := h.store.CreateTask(store.CreateTaskInput{
+		FromRole: config.RoleMuse, ToRole: config.RoleAntigravity, Kind: "media_task", Prompt: "oracle test",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := h.store.ClaimNextQueuedTask(config.RoleAntigravity, "agy-bridge", 180); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.store.SetAgyConversation(tkRun.ID, "conv-oracle"); err != nil {
+		t.Fatal(err)
+	}
+	convDir := filepath.Join(h.cfg.AntigravityHome, "brain", "conv-oracle")
+	_ = os.MkdirAll(convDir, 0o700)
+	outsideExist := filepath.Join(t.TempDir(), "exists.txt")
+	_ = os.WriteFile(outsideExist, []byte("secret"), 0o600)
+	outsideMissing := filepath.Join(t.TempDir(), "does-not-exist.txt")
+
+	_, rExist := h.callMCP(t, h.agyToken, "", "", map[string]any{
+		"jsonrpc": "2.0", "id": 200, "method": "tools/call",
+		"params": map[string]any{"name": "upload_artifact", "arguments": map[string]any{"local_path": outsideExist, "task_id": tkRun.ID}},
+	})
+	_, rMiss := h.callMCP(t, h.agyToken, "", "", map[string]any{
+		"jsonrpc": "2.0", "id": 201, "method": "tools/call",
+		"params": map[string]any{"name": "upload_artifact", "arguments": map[string]any{"local_path": outsideMissing, "task_id": tkRun.ID}},
+	})
+	dExist, e1 := decodeToolResult(t, rExist)
+	dMiss, e2 := decodeToolResult(t, rMiss)
+	if !e1 || !e2 || dExist["error"] != dMiss["error"] {
+		t.Fatalf("filesystem existence oracle leaked distinct errors: exist=%v miss=%v", dExist, dMiss)
+	}
+
+	symExist := filepath.Join(convDir, "sym1.txt")
+	symMiss := filepath.Join(convDir, "sym2.txt")
+	_ = os.Symlink(outsideExist, symExist)
+	_ = os.Symlink(outsideMissing, symMiss)
+	_, rSym1 := h.callMCP(t, h.agyToken, "", "", map[string]any{
+		"jsonrpc": "2.0", "id": 202, "method": "tools/call",
+		"params": map[string]any{"name": "upload_artifact", "arguments": map[string]any{"local_path": symExist, "task_id": tkRun.ID}},
+	})
+	_, rSym2 := h.callMCP(t, h.agyToken, "", "", map[string]any{
+		"jsonrpc": "2.0", "id": 203, "method": "tools/call",
+		"params": map[string]any{"name": "upload_artifact", "arguments": map[string]any{"local_path": symMiss, "task_id": tkRun.ID}},
+	})
+	ds1, se1 := decodeToolResult(t, rSym1)
+	ds2, se2 := decodeToolResult(t, rSym2)
+	if !se1 || !se2 || ds1["error"] != ds2["error"] {
+		t.Fatalf("symlink target oracle leaked distinct errors: exist=%v miss=%v", ds1, ds2)
+	}
+
+	// 2. Cross-role parent_task_id RBAC: muse cannot attach to admin -> antigravity task.
+	tAdm, _, err := h.store.CreateTask(store.CreateTaskInput{
+		FromRole: config.RoleAdmin, ToRole: config.RoleAntigravity, Kind: "general", Prompt: "admin private",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, badParent := h.callMCP(t, h.museToken, "", "", map[string]any{
+		"jsonrpc": "2.0", "id": 204, "method": "tools/call",
+		"params": map[string]any{"name": "create_task", "arguments": map[string]any{"kind": "general", "prompt": "child", "parent_task_id": tAdm.ID}},
+	})
+	if d, isErr := decodeToolResult(t, badParent); !isErr || !strings.Contains(fmt.Sprint(d["error"]), "not found") {
+		t.Fatalf("muse must get not-found for admin parent_task_id, got err=%v data=%v", isErr, d)
+	}
+
+	// 3. Admin cannot attach nonexistent artifact_ids.
+	_, badAdmArt := h.callMCP(t, h.admToken, "", "", map[string]any{
+		"jsonrpc": "2.0", "id": 205, "method": "tools/call",
+		"params": map[string]any{
+			"name":      "create_task",
+			"arguments": map[string]any{"to": "antigravity", "kind": "general", "prompt": "bad art", "artifact_ids": []string{"art_does_not_exist"}},
+		},
+	})
+	if _, isErr := decodeToolResult(t, badAdmArt); !isErr {
+		t.Fatal("admin must not be allowed to attach nonexistent artifact_id")
+	}
+
+	// 4. Upfront validation of default project_key and default model when omitted.
+	h.cfg.DefaultProjectKey = "unlisted_default"
+	_, badDefProj := h.callMCP(t, h.museToken, "", "", map[string]any{
+		"jsonrpc": "2.0", "id": 206, "method": "tools/call",
+		"params": map[string]any{"name": "create_task", "arguments": map[string]any{"kind": "general", "prompt": "default proj"}},
+	})
+	if _, isErr := decodeToolResult(t, badDefProj); !isErr {
+		t.Fatal("create_task must fail upfront when DefaultProjectKey is not allowlisted")
+	}
+	h.cfg.DefaultProjectKey = "demo"
+
+	h.cfg.AllowedModels = []string{"flash"}
+	_, badDefModel := h.callMCP(t, h.museToken, "", "", map[string]any{
+		"jsonrpc": "2.0", "id": 207, "method": "tools/call",
+		"params": map[string]any{"name": "create_task", "arguments": map[string]any{"kind": "general", "prompt": "default model"}},
+	})
+	if _, isErr := decodeToolResult(t, badDefModel); !isErr {
+		t.Fatal("create_task must fail upfront when default model is excluded from AllowedModels")
+	}
+	h.cfg.AllowedModels = nil
+
+	// 5. Media tool input bounds and validation.
+	_, longTID := h.callMCP(t, h.agyToken, "", "", map[string]any{
+		"jsonrpc": "2.0", "id": 208, "method": "tools/call",
+		"params": map[string]any{"name": "upload_artifact", "arguments": map[string]any{"local_path": "/tmp/a.png", "task_id": strings.Repeat("x", 200)}},
+	})
+	if _, isErr := decodeToolResult(t, longTID); !isErr {
+		t.Fatal("upload_artifact must reject oversized task_id")
+	}
+	_, badRatio := h.callMCP(t, h.museToken, "", "", map[string]any{
+		"jsonrpc": "2.0", "id": 209, "method": "tools/call",
+		"params": map[string]any{"name": "agy_generate_image", "arguments": map[string]any{"prompt": "cat", "aspect_ratio": "16:9; rm -rf /"}},
+	})
+	if _, isErr := decodeToolResult(t, badRatio); !isErr {
+		t.Fatal("agy_generate_image must reject invalid aspect_ratio")
+	}
+
+	// 6. Streaming disk quota on POST /artifacts: valid multipart near quota succeeds (no false 507),
+	// and chunked Transfer-Encoding (ContentLength=-1) exceeding remaining quota returns 507 cleanly.
+	h.cfg.MaxArtifactDiskBytes = 100
+	var okBody bytes.Buffer
+	mwOk := multipart.NewWriter(&okBody)
+	pOk, _ := mwOk.CreateFormFile("file", "fit.txt")
+	_, _ = pOk.Write(bytes.Repeat([]byte("a"), 90))
+	_ = mwOk.WriteField("mime_type", "text/plain")
+	mwOk.Close()
+	reqOk, _ := http.NewRequest(http.MethodPost, h.ts.URL+"/artifacts", &okBody)
+	reqOk.Header.Set("Authorization", "Bearer "+h.museToken)
+	reqOk.Header.Set("Content-Type", mwOk.FormDataContentType())
+	respOk, err := http.DefaultClient.Do(reqOk)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = io.ReadAll(respOk.Body)
+	respOk.Body.Close()
+	if respOk.StatusCode != http.StatusCreated {
+		t.Fatalf("expected 201 for 90-byte file under 100-byte quota despite multipart overhead, got %d", respOk.StatusCode)
+	}
+
+	// Chunked upload (ContentLength == -1 via io.Pipe) trying to write 50 bytes when only 10 bytes remain -> 507.
+	pr, pw := io.Pipe()
+	mwChunk := multipart.NewWriter(pw)
+	go func() {
+		pf, _ := mwChunk.CreateFormFile("file", "over.txt")
+		_, _ = pf.Write(bytes.Repeat([]byte("b"), 50))
+		_ = mwChunk.WriteField("mime_type", "text/plain")
+		_ = mwChunk.Close()
+		_ = pw.Close()
+	}()
+	reqChunk, _ := http.NewRequest(http.MethodPost, h.ts.URL+"/artifacts", pr)
+	reqChunk.Header.Set("Authorization", "Bearer "+h.museToken)
+	reqChunk.Header.Set("Content-Type", mwChunk.FormDataContentType())
+	respChunk, err := http.DefaultClient.Do(reqChunk)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = io.ReadAll(respChunk.Body)
+	respChunk.Body.Close()
+	if respChunk.StatusCode != http.StatusInsufficientStorage {
+		t.Fatalf("expected 507 for chunked upload exceeding remaining quota, got %d", respChunk.StatusCode)
+	}
+
+	// 7. Fast 64-chunk burst + complete succeeds without 429, and oversized chunk returns 413 immediately.
+	h.cfg.MaxArtifactDiskBytes = 10 << 20
+	initBody, _ := json.Marshal(map[string]any{"filename": "burst.txt", "mime_type": "text/plain", "total_size": 640})
+	reqInit, _ := http.NewRequest(http.MethodPost, h.ts.URL+"/artifacts/uploads", bytes.NewReader(initBody))
+	reqInit.Header.Set("Authorization", "Bearer "+h.museToken)
+	respInit, err := http.DefaultClient.Do(reqInit)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var initOut map[string]any
+	_ = json.NewDecoder(respInit.Body).Decode(&initOut)
+	respInit.Body.Close()
+	uplURL := initOut["upload_url"].(string)
+
+	// Oversized chunk (> remain) -> 413
+	reqBig, _ := http.NewRequest(http.MethodPut, uplURL+"?offset=0", bytes.NewReader(bytes.Repeat([]byte("z"), 700)))
+	reqBig.Header.Set("Authorization", "Bearer "+h.museToken)
+	respBig, err := http.DefaultClient.Do(reqBig)
+	if err != nil {
+		t.Fatal(err)
+	}
+	respBig.Body.Close()
+	if respBig.StatusCode != http.StatusRequestEntityTooLarge {
+		t.Fatalf("expected 413 for chunk exceeding remaining size, got %d", respBig.StatusCode)
+	}
+
+	chunkData := []byte("0123456789")
+	for i := 0; i < 64; i++ {
+		reqPart, _ := http.NewRequest(http.MethodPut, fmt.Sprintf("%s?offset=%d", uplURL, i*10), bytes.NewReader(chunkData))
+		reqPart.Header.Set("Authorization", "Bearer "+h.museToken)
+		rp, err := http.DefaultClient.Do(reqPart)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, _ = io.ReadAll(rp.Body)
+		rp.Body.Close()
+		if rp.StatusCode != http.StatusOK {
+			t.Fatalf("chunk %d failed with %d (burst rate limit too tight?)", i, rp.StatusCode)
+		}
+	}
+	reqComp, _ := http.NewRequest(http.MethodPost, uplURL+"/complete", nil)
+	reqComp.Header.Set("Authorization", "Bearer "+h.museToken)
+	respComp, err := http.DefaultClient.Do(reqComp)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = io.ReadAll(respComp.Body)
+	respComp.Body.Close()
+	if respComp.StatusCode != http.StatusCreated {
+		t.Fatalf("expected 201 on 64-chunk complete, got %d", respComp.StatusCode)
+	}
+
+	// 8. PRAGMA user_version is set to 2 so schema backfill does not re-run on every startup.
+	rawDB, err := sql.Open("sqlite3", h.cfg.DBPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rawDB.Close()
+	var ver int
+	if err := rawDB.QueryRow(`PRAGMA user_version`).Scan(&ver); err != nil || ver != 2 {
+		t.Fatalf("expected PRAGMA user_version=2, got %d err=%v", ver, err)
+	}
+
+	// 9. Phase 1-3: CrossOriginProtection (Sec-Fetch-Site), LoadCredential=, and ephemeral task-scoped tokens.
+	copCfg := config.DefaultConfig()
+	copCfg.PublicURL = "https://mcp.example.com"
+	copGuard := auth.NewGuard(&copCfg)
+	csReq := httptest.NewRequest(http.MethodPost, "/mcp", nil)
+	csReq.Host = "mcp.example.com"
+	csReq.Header.Set("Sec-Fetch-Site", "cross-site")
+	csReq.Header.Set("Origin", "https://attacker.example.org")
+	if copGuard.CheckOrigin(csReq) {
+		t.Fatal("CrossOriginProtection must block Sec-Fetch-Site: cross-site from untrusted origin")
+	}
+
+	credDir := t.TempDir()
+	credSecret := config.RandomHex(32)
+	_ = os.WriteFile(filepath.Join(credDir, "signing_secret"), []byte(credSecret+"\n"), 0o600)
+	t.Setenv("CREDENTIALS_DIRECTORY", credDir)
+	cfgPath := filepath.Join(t.TempDir(), "cfg.json")
+	baseCfg := config.DefaultConfig()
+	baseCfg.SigningSecret = config.RandomHex(32)
+	_ = config.Save(cfgPath, &baseCfg)
+	loadedCfg, err := config.Load(cfgPath)
+	if err != nil || loadedCfg.SigningSecret != credSecret {
+		t.Fatalf("LoadCredential signing_secret override failed: err=%v matched=%v", err, loadedCfg != nil && loadedCfg.SigningSecret == credSecret)
+	}
+
+	// Ephemeral task-scoped token can read/deliver ONLY its bound task and cannot list/create/access others.
+	tOther, _, _ := h.store.CreateTask(store.CreateTaskInput{FromRole: config.RoleMuse, ToRole: config.RoleAntigravity, Kind: "general", Prompt: "other"})
+	ephemGuard := auth.NewGuard(h.cfg)
+	ephemTok := ephemGuard.MintTaskToken(tkRun.ID, 5*time.Minute)
+	if ephemTok == "" || !strings.Contains(auth.Redact("Bearer "+ephemTok), "[REDACTED]") {
+		t.Fatalf("ephemeral token missing or not redacted: %q", ephemTok)
+	}
+	_, eList := h.callMCP(t, ephemTok, "", "", map[string]any{
+		"jsonrpc": "2.0", "id": 220, "method": "tools/call",
+		"params": map[string]any{"name": "list_tasks", "arguments": map[string]any{}},
+	})
+	if _, isErr := decodeToolResult(t, eList); !isErr {
+		t.Fatal("ephemeral task token must NOT call list_tasks")
+	}
+	_, eOther := h.callMCP(t, ephemTok, "", "", map[string]any{
+		"jsonrpc": "2.0", "id": 221, "method": "tools/call",
+		"params": map[string]any{"name": "get_task", "arguments": map[string]any{"task_id": tOther.ID}},
+	})
+	if _, isErr := decodeToolResult(t, eOther); !isErr {
+		t.Fatal("ephemeral task token must NOT read another task")
+	}
+	_, eOwn := h.callMCP(t, ephemTok, "", "", map[string]any{
+		"jsonrpc": "2.0", "id": 222, "method": "tools/call",
+		"params": map[string]any{"name": "get_task", "arguments": map[string]any{"task_id": tkRun.ID}},
+	})
+	if d, isErr := decodeToolResult(t, eOwn); isErr {
+		t.Fatalf("ephemeral task token should read its own task, got %v", d)
 	}
 }

@@ -2,12 +2,13 @@ package artifacts
 
 import (
 	"bytes"
-	"encoding/binary"
 	"encoding/json"
 	"net/http"
 	"path/filepath"
 	"regexp"
 	"strings"
+
+	"github.com/gabriel-vasile/mimetype"
 )
 
 const sniffWindow = 64 * 1024
@@ -24,6 +25,7 @@ var allowedMIMEs = map[string]string{
 	"audio/x-wav":      ".wav",
 	"audio/ogg":        ".ogg",
 	"audio/mp4":        ".m4a",
+	"audio/x-m4a":      ".m4a",
 	"audio/aac":        ".aac",
 	"audio/flac":       ".flac",
 	"video/mp4":        ".mp4",
@@ -55,15 +57,16 @@ func isAllowedUploadExt(path string) bool {
 	return allowedLocalExts[ext]
 }
 
+func detectMIME(b []byte) string {
+	m := mimetype.Detect(b)
+	return strings.ToLower(strings.TrimSpace(strings.Split(m.String(), ";")[0]))
+}
+
 func normalizeAllowedMIME(raw string, sniff []byte) (string, string, bool) {
 	base := strings.ToLower(strings.TrimSpace(strings.Split(raw, ";")[0]))
 	if base == "" || base == "application/octet-stream" {
 		if len(sniff) > 0 {
-			if m := detectMagicMIME(sniff); m != "" {
-				base = m
-			} else {
-				base = strings.ToLower(strings.TrimSpace(strings.Split(http.DetectContentType(sniff), ";")[0]))
-			}
+			base = detectMIME(sniff)
 		}
 	}
 	ext, ok := allowedMIMEs[base]
@@ -73,114 +76,53 @@ func normalizeAllowedMIME(raw string, sniff []byte) (string, string, bool) {
 	if len(sniff) == 0 {
 		return base, ext, true
 	}
-	if !matchesMagicAndSafe(base, sniff) {
+	if !matchesDetectedAndSafe(base, sniff) {
 		return "", "", false
 	}
 	return base, ext, true
 }
 
-func detectMagicMIME(b []byte) string {
-	switch {
-	case bytes.HasPrefix(b, []byte("\x89PNG\r\n\x1a\n")):
-		return "image/png"
-	case bytes.HasPrefix(b, []byte{0xFF, 0xD8, 0xFF}):
-		return "image/jpeg"
-	case bytes.HasPrefix(b, []byte("GIF87a")) || bytes.HasPrefix(b, []byte("GIF89a")):
-		return "image/gif"
-	case len(b) >= 12 && bytes.Equal(b[:4], []byte("RIFF")) && bytes.Equal(b[8:12], []byte("WEBP")):
-		return "image/webp"
-	case bytes.HasPrefix(b, []byte("%PDF-")):
-		return "application/pdf"
-	case len(b) >= 12 && bytes.Equal(b[:4], []byte("RIFF")) && bytes.Equal(b[8:12], []byte("WAVE")):
-		return "audio/wav"
-	case bytes.HasPrefix(b, []byte("OggS")):
-		return "audio/ogg"
-	case bytes.HasPrefix(b, []byte("fLaC")):
-		return "audio/flac"
-	case bytes.HasPrefix(b, []byte{0x1A, 0x45, 0xDF, 0xA3}):
-		return "video/webm"
-	case len(b) >= 8 && binary.BigEndian.Uint32(b[:4]) >= 8 && bytes.Equal(b[4:8], []byte("ftyp")):
-		return "video/mp4"
-	case bytes.HasPrefix(b, []byte("ID3")):
-		return "audio/mpeg"
-	default:
-		return ""
-	}
-}
-
-func matchesMagicAndSafe(mimeType string, b []byte) bool {
-	switch mimeType {
-	case "image/png":
-		return bytes.HasPrefix(b, []byte("\x89PNG\r\n\x1a\n"))
-	case "image/jpeg":
-		return bytes.HasPrefix(b, []byte{0xFF, 0xD8, 0xFF})
-	case "image/gif":
-		return bytes.HasPrefix(b, []byte("GIF87a")) || bytes.HasPrefix(b, []byte("GIF89a"))
-	case "image/webp":
-		return len(b) >= 12 && bytes.Equal(b[:4], []byte("RIFF")) && bytes.Equal(b[8:12], []byte("WEBP"))
-	case "application/pdf":
-		return bytes.HasPrefix(b, []byte("%PDF-"))
-	case "audio/wav", "audio/x-wav":
-		return len(b) >= 12 && bytes.Equal(b[:4], []byte("RIFF")) && bytes.Equal(b[8:12], []byte("WAVE"))
-	case "audio/ogg":
-		return bytes.HasPrefix(b, []byte("OggS"))
-	case "audio/flac":
-		return bytes.HasPrefix(b, []byte("fLaC"))
-	case "audio/mpeg", "audio/mp3":
-		if bytes.HasPrefix(b, []byte("ID3")) {
-			return true
-		}
-		// Require valid MPEG frame header: sync 11 bits, non-reserved version/layer, non-bad bitrate.
-		return len(b) >= 4 && b[0] == 0xFF && (b[1]&0xE0) == 0xE0 &&
-			(b[1]&0x18) != 0x08 && (b[1]&0x06) != 0x00 && (b[2]&0xF0) != 0xF0
-	case "audio/aac":
-		if bytes.HasPrefix(b, []byte("ADIF")) {
-			return true
-		}
-		// Require valid ADTS header: 12-bit sync + layer == 00.
-		return len(b) >= 7 && b[0] == 0xFF && (b[1]&0xF6) == 0xF0
-	case "video/mp4", "audio/mp4":
-		return len(b) >= 8 && binary.BigEndian.Uint32(b[:4]) >= 8 && bytes.Equal(b[4:8], []byte("ftyp"))
-	case "video/quicktime":
-		if len(b) < 8 {
-			return false
-		}
-		atomSize := binary.BigEndian.Uint32(b[:4])
-		if atomSize != 1 && atomSize < 8 {
-			return false
-		}
-		// Reject ASCII text prefixes masquerading as QuickTime box sizes.
-		if atomSize > 256*1024*1024 {
-			return false
-		}
-		box := string(b[4:8])
-		return box == "ftyp" || box == "moov" || box == "mdat" || box == "wide" || box == "free"
-	case "video/webm":
-		return bytes.HasPrefix(b, []byte{0x1A, 0x45, 0xDF, 0xA3})
+func matchesDetectedAndSafe(want string, b []byte) bool {
+	detected := detectMIME(b)
+	switch want {
 	case "text/plain", "text/markdown", "application/json":
-		return isSafeTextPayload(mimeType, b)
+		return isSafeTextPayload(want, detected, b)
+	case "audio/wav", "audio/x-wav":
+		return detected == "audio/wav" || detected == "audio/x-wav"
+	case "audio/mpeg", "audio/mp3":
+		return detected == "audio/mpeg" || detected == "audio/mp3"
+	case "audio/mp4", "audio/x-m4a", "video/mp4":
+		return detected == "audio/mp4" || detected == "audio/x-m4a" || detected == "video/mp4"
+	case "video/quicktime":
+		return detected == "video/quicktime" || detected == "video/mp4"
+	case "audio/ogg":
+		return detected == "audio/ogg" || detected == "application/ogg" || detected == "video/ogg"
+	case "audio/aac":
+		if detected == "audio/aac" {
+			return true
+		}
+		// ADTS AAC frames occasionally classify as octet-stream on very short buffers.
+		return len(b) >= 7 && b[0] == 0xFF && (b[1]&0xF6) == 0xF0
 	default:
-		return false
+		return detected == want
 	}
 }
 
-func isSafeTextPayload(mimeType string, b []byte) bool {
+func isSafeTextPayload(mimeType, detected string, b []byte) bool {
 	if bytes.IndexByte(b, 0) >= 0 {
 		return false
 	}
-	// Block executables and binary archives disguised as text.
-	if bytes.HasPrefix(b, []byte{0x7F, 'E', 'L', 'F'}) ||
-		bytes.HasPrefix(b, []byte("PK\x03\x04")) ||
-		bytes.HasPrefix(b, []byte{0x1F, 0x8B}) ||
-		bytes.HasPrefix(b, []byte{0xCA, 0xFE, 0xBA, 0xBE}) ||
-		bytes.HasPrefix(b, []byte{0xCF, 0xFA, 0xED, 0xFE}) ||
-		bytes.HasPrefix(b, []byte{0xFE, 0xED, 0xFA, 0xCF}) {
-		return false
-	}
-	detected := strings.ToLower(http.DetectContentType(b))
-	if strings.Contains(detected, "text/html") || strings.Contains(detected, "image/svg") ||
-		strings.Contains(detected, "javascript") || strings.Contains(detected, "application/octet-stream") {
-		return false
+	// Reject any binary/archive/executable/SVG/HTML/JS detection from mimetype or net/http.
+	httpDet := strings.ToLower(http.DetectContentType(b))
+	for _, d := range []string{detected, httpDet} {
+		if strings.Contains(d, "text/html") || strings.Contains(d, "image/svg") ||
+			strings.Contains(d, "javascript") || strings.Contains(d, "application/xml") ||
+			strings.Contains(d, "text/xml") || strings.Contains(d, "application/octet-stream") {
+			return false
+		}
+		if d != "" && !strings.HasPrefix(d, "text/") && d != "application/json" && d != "text/csv" {
+			return false
+		}
 	}
 	if reDangerousMarkup.Match(b) || reDangerousScript.Match(b) {
 		return false

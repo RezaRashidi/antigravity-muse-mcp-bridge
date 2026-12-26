@@ -405,3 +405,104 @@ func TestAuditFixesBridgeAndWatchdog(t *testing.T) {
 		}
 	}
 }
+
+func TestRound2BridgeRetryBackoffAndNonHTTPFallback(t *testing.T) {
+	dir := t.TempDir()
+	cfgVal := config.DefaultConfig()
+	cfg := &cfgVal
+	cfg.DBPath = filepath.Join(dir, "state.db")
+	cfg.ArtifactDir = filepath.Join(dir, "artifacts")
+	cfg.AntigravityHome = filepath.Join(dir, "agy")
+	cfg.SigningSecret = config.RandomHex(32)
+	cfg.AllowUnscopedWorkspace = true
+
+	st, err := store.Open(cfg.DBPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	art, err := artifacts.NewManager(cfg, st, auth.NewGuard(cfg))
+	if err != nil {
+		t.Fatal(err)
+	}
+	bridge := NewBridge(cfg, st, art)
+	bridge.retryBaseDelay = 40 * time.Millisecond
+
+	// 1. Transport error on CreateConversation must NOT trigger a redundant flash fallback call.
+	var createCalls atomic.Int32
+	mockLS := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, "ListConversations") {
+			_, _ = w.Write([]byte(`{"conversations":[]}`))
+			return
+		}
+		if strings.HasSuffix(r.URL.Path, "CreateConversation") {
+			createCalls.Add(1)
+			if hj, ok := w.(http.Hijacker); ok {
+				if conn, _, err := hj.Hijack(); err == nil {
+					_ = conn.Close()
+					return
+				}
+			}
+			http.Error(w, "err", http.StatusInternalServerError)
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer mockLS.Close()
+
+	port := strings.Split(mockLS.Listener.Addr().String(), ":")[1]
+	_ = os.MkdirAll(filepath.Join(cfg.AntigravityHome, "daemon"), 0o700)
+	_ = os.WriteFile(filepath.Join(cfg.AntigravityHome, "daemon", "hub_test.json"),
+		[]byte(fmt.Sprintf(`{"httpPort":%s,"csrfToken":"tok"}`, port)), 0o600)
+
+	tk, _, err := st.CreateTask(store.CreateTaskInput{
+		FromRole: config.RoleMuse, ToRole: config.RoleAntigravity, Kind: "general", Prompt: "backoff test",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Attempt 1 fails with transport error -> only 1 CreateConversation call (no flash fallback), task requeued.
+	bridge.drainQueued(context.Background())
+	if createCalls.Load() != 1 {
+		t.Fatalf("transport error must not trigger flash fallback; got %d CreateConversation calls", createCalls.Load())
+	}
+	got, _ := st.GetTask(tk.ID)
+	if got.Status != store.StatusQueued {
+		t.Fatalf("expected task requeued after attempt 1, got %s", got.Status)
+	}
+
+	// Immediate second drainQueued during backoff window must NOT burn attempt 2.
+	bridge.drainQueued(context.Background())
+	if createCalls.Load() != 1 {
+		t.Fatalf("backoff failed: drainQueued burned retry immediately (%d calls)", createCalls.Load())
+	}
+
+	// After backoff elapses, attempt 2 runs, then attempt 3 marks task failed and cleans dispatchRetries.
+	time.Sleep(55 * time.Millisecond)
+	bridge.drainQueued(context.Background())
+	if createCalls.Load() != 2 {
+		t.Fatalf("expected attempt 2 after backoff, got %d calls", createCalls.Load())
+	}
+	time.Sleep(95 * time.Millisecond)
+	bridge.drainQueued(context.Background())
+	if createCalls.Load() != 3 {
+		t.Fatalf("expected attempt 3 after backoff, got %d calls", createCalls.Load())
+	}
+	got, _ = st.GetTask(tk.ID)
+	if got.Status != store.StatusFailed {
+		t.Fatalf("expected task failed after 3 attempts, got %s", got.Status)
+	}
+
+	// 2. watchRunning prunes stale dispatchRetries entries older than 15m.
+	bridge.mu.Lock()
+	bridge.dispatchRetries["tsk_stale"] = dispatchRetryState{attempts: 1, nextAt: time.Now().Add(-20 * time.Minute)}
+	bridge.mu.Unlock()
+	bridge.watchRunning(context.Background())
+	bridge.mu.Lock()
+	_, exists := bridge.dispatchRetries["tsk_stale"]
+	bridge.mu.Unlock()
+	if exists {
+		t.Fatal("watchRunning failed to prune stale dispatchRetries entry")
+	}
+}

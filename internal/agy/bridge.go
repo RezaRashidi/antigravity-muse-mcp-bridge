@@ -27,9 +27,27 @@ import (
 	"agy-muse-mcp/internal/store"
 )
 
-const maxDispatchRetries = 3
+const (
+	maxDispatchRetries       = 3
+	defaultDispatchRetryBase = 5 * time.Second
+)
 
 var errPermanentDispatch = errors.New("permanent dispatch error")
+
+type lsStatusError struct {
+	path   string
+	status int
+	body   string
+}
+
+func (e *lsStatusError) Error() string {
+	return fmt.Sprintf("LS %s HTTP %d: %s", e.path, e.status, e.body)
+}
+
+type dispatchRetryState struct {
+	attempts int
+	nextAt   time.Time
+}
 
 // LSEndpoint holds the discovered local language_server connection info.
 type LSEndpoint struct {
@@ -49,6 +67,7 @@ type Bridge struct {
 	cfg      *config.Config
 	store    *store.Store
 	art      *artifacts.Manager
+	guard    *auth.Guard
 	lsClient *http.Client
 	dmClient *http.Client
 	dmErr    error
@@ -57,7 +76,8 @@ type Bridge struct {
 	mu              sync.Mutex
 	idleSeen        map[string]time.Time
 	asyncCache      map[string]asyncScanCache
-	dispatchRetries map[string]int
+	dispatchRetries map[string]dispatchRetryState
+	retryBaseDelay  time.Duration
 	cachedLS        LSEndpoint
 	cachedLSAt      time.Time
 }
@@ -110,12 +130,14 @@ func NewBridge(cfg *config.Config, st *store.Store, art *artifacts.Manager) *Bri
 		cfg:             cfg,
 		store:           st,
 		art:             art,
+		guard:           auth.NewGuard(cfg),
 		lsClient:        lsClient,
 		dmClient:        dmClient,
 		dmErr:           dmErr,
 		idleSeen:        map[string]time.Time{},
 		asyncCache:      map[string]asyncScanCache{},
-		dispatchRetries: map[string]int{},
+		dispatchRetries: map[string]dispatchRetryState{},
+		retryBaseDelay:  defaultDispatchRetryBase,
 	}
 }
 
@@ -266,7 +288,7 @@ func (b *Bridge) callLS(ctx context.Context, ep LSEndpoint, path string, body an
 		if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
 			b.invalidateLS()
 		}
-		return out, fmt.Errorf("LS %s HTTP %d: %s", path, resp.StatusCode, strings.TrimSpace(string(out)))
+		return out, &lsStatusError{path: path, status: resp.StatusCode, body: strings.TrimSpace(string(out))}
 	}
 	return out, nil
 }
@@ -307,12 +329,26 @@ func (b *Bridge) drainQueued(ctx context.Context) {
 		if err != nil || t == nil {
 			return
 		}
+		b.mu.Lock()
+		rs := b.dispatchRetries[t.ID]
+		b.mu.Unlock()
+		if !rs.nextAt.IsZero() && time.Now().Before(rs.nextAt) {
+			_ = b.store.RequeueTask(t.ID)
+			return
+		}
 		if err := b.dispatchTask(ctx, t); err != nil {
 			log.Printf("[agy-bridge] dispatch %s failed: %s", t.ID, auth.Redact(err.Error()))
 			if !errors.Is(err, errPermanentDispatch) {
 				b.mu.Lock()
-				attempts := b.dispatchRetries[t.ID] + 1
-				b.dispatchRetries[t.ID] = attempts
+				attempts := b.dispatchRetries[t.ID].attempts + 1
+				baseDelay := b.retryBaseDelay
+				if baseDelay <= 0 {
+					baseDelay = defaultDispatchRetryBase
+				}
+				b.dispatchRetries[t.ID] = dispatchRetryState{
+					attempts: attempts,
+					nextAt:   time.Now().Add(time.Duration(attempts) * baseDelay),
+				}
 				b.mu.Unlock()
 				if attempts < maxDispatchRetries {
 					_ = b.store.RequeueTask(t.ID)
@@ -381,7 +417,10 @@ func (b *Bridge) dispatchTask(ctx context.Context, t *store.Task) error {
 		}
 	}
 	out, err := b.callLS(ctx, ep, "/product.v1.ConversationService/CreateConversation", payload)
-	if err != nil && model != fallbackAgyModel && isModelAllowed(fallbackAgyModel, b.cfg.AllowedModels) {
+	var lsErr *lsStatusError
+	if err != nil && errors.As(err, &lsErr) &&
+		lsErr.status != http.StatusUnauthorized && lsErr.status != http.StatusForbidden &&
+		model != fallbackAgyModel && isModelAllowed(fallbackAgyModel, b.cfg.AllowedModels) {
 		log.Printf("[agy-bridge] CreateConversation model=%s failed (%s); retrying with %s", model, auth.Redact(err.Error()), fallbackAgyModel)
 		payload["model"] = fallbackAgyModel
 		out, err = b.callLS(ctx, ep, "/product.v1.ConversationService/CreateConversation", payload)

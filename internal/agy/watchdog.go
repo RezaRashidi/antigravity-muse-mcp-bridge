@@ -126,7 +126,8 @@ func (b *Bridge) watchRunning(ctx context.Context) {
 			activeConvs[t.AgyConversationID] = true
 		}
 	}
-	// Prune idleSeen and asyncCache for completed/canceled tasks to prevent memory leaks.
+	// Prune idleSeen, asyncCache, and stale dispatchRetries to prevent memory leaks.
+	pruneBefore := time.Now().Add(-15 * time.Minute)
 	b.mu.Lock()
 	for id := range b.idleSeen {
 		if !activeIDs[id] {
@@ -136,6 +137,11 @@ func (b *Bridge) watchRunning(ctx context.Context) {
 	for cid := range b.asyncCache {
 		if !activeConvs[cid] {
 			delete(b.asyncCache, cid)
+		}
+	}
+	for id, rs := range b.dispatchRetries {
+		if rs.nextAt.Before(pruneBefore) {
+			delete(b.dispatchRetries, id)
 		}
 	}
 	b.mu.Unlock()

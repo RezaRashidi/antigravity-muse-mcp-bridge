@@ -4,12 +4,13 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"net/url"
 	"os"
 	"path/filepath"
 	"sync"
 	"time"
 
-	_ "modernc.org/sqlite"
+	_ "github.com/ncruces/go-sqlite3/driver"
 )
 
 var (
@@ -41,8 +42,14 @@ func Open(dbPath string) (*Store, error) {
 		_ = f.Close()
 	}
 
-	wDSN := dbPath + "?_txlock=immediate&_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)&_pragma=foreign_keys(ON)&_pragma=synchronous(NORMAL)&_pragma=temp_store(MEMORY)&_pragma=cache_size(-8000)"
-	wdb, err := sql.Open("sqlite", wDSN)
+	absPath, err := filepath.Abs(dbPath)
+	if err != nil {
+		absPath = dbPath
+	}
+	baseURI := (&url.URL{Scheme: "file", Path: filepath.ToSlash(absPath)}).String()
+
+	wDSN := baseURI + "?_txlock=immediate&_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)&_pragma=foreign_keys(ON)&_pragma=synchronous(NORMAL)&_pragma=temp_store(MEMORY)&_pragma=cache_size(-8000)"
+	wdb, err := sql.Open("sqlite3", wDSN)
 	if err != nil {
 		return nil, fmt.Errorf("open sqlite write pool: %w", err)
 	}
@@ -51,8 +58,8 @@ func Open(dbPath string) (*Store, error) {
 		_ = wdb.Close()
 		return nil, err
 	}
-	rDSN := dbPath + "?_pragma=busy_timeout(5000)&_pragma=query_only(ON)&_pragma=temp_store(MEMORY)&_pragma=cache_size(-8000)"
-	rdb, err := sql.Open("sqlite", rDSN)
+	rDSN := baseURI + "?_pragma=busy_timeout(5000)&_pragma=query_only(ON)&_pragma=temp_store(MEMORY)&_pragma=cache_size(-8000)"
+	rdb, err := sql.Open("sqlite3", rDSN)
 	if err != nil {
 		_ = wdb.Close()
 		return nil, fmt.Errorf("open sqlite read pool: %w", err)
@@ -223,20 +230,35 @@ CREATE INDEX IF NOT EXISTS idx_audit_created ON audit_log(created_at);
 	if _, err := db.Exec(ddl); err != nil {
 		return fmt.Errorf("init schema: %w", err)
 	}
-	// Backwards-compatible column migrations for existing databases.
-	_, _ = db.Exec(`ALTER TABLE tasks ADD COLUMN started_at TEXT NOT NULL DEFAULT ''`)
-	_, _ = db.Exec(`ALTER TABLE uploads ADD COLUMN sha_state BLOB`)
+	var schemaVer int
+	if err := db.QueryRow(`PRAGMA user_version`).Scan(&schemaVer); err != nil {
+		return fmt.Errorf("read schema version: %w", err)
+	}
+	if schemaVer < 2 {
+		// Backwards-compatible column migrations for existing databases.
+		_, _ = db.Exec(`ALTER TABLE tasks ADD COLUMN started_at TEXT NOT NULL DEFAULT ''`)
+		_, _ = db.Exec(`ALTER TABLE uploads ADD COLUMN sha_state BLOB`)
 
-	// Backfill task_artifacts junction table once from existing JSON arrays (idempotent).
-	_, _ = db.Exec(`INSERT OR IGNORE INTO task_artifacts (artifact_id, task_id)
-		SELECT j.value, t.id FROM tasks t, json_each(t.artifact_ids_json) j
-		WHERE t.artifact_ids_json != '[]' AND typeof(j.value) = 'text' AND j.value != ''`)
-	_, _ = db.Exec(`INSERT OR IGNORE INTO task_artifacts (artifact_id, task_id)
-		SELECT j.value, t.id FROM tasks t, json_each(t.result_artifact_ids_json) j
-		WHERE t.result_artifact_ids_json != '[]' AND typeof(j.value) = 'text' AND j.value != ''`)
-	_, _ = db.Exec(`INSERT OR IGNORE INTO task_artifacts (artifact_id, task_id)
-		SELECT j.value, m.task_id FROM task_messages m, json_each(m.artifact_ids_json) j
-		WHERE m.artifact_ids_json != '[]' AND typeof(j.value) = 'text' AND j.value != ''`)
+		// Backfill task_artifacts junction table once from existing JSON arrays (idempotent).
+		if _, err := db.Exec(`INSERT OR IGNORE INTO task_artifacts (artifact_id, task_id)
+			SELECT j.value, t.id FROM tasks t, json_each(t.artifact_ids_json) j
+			WHERE t.artifact_ids_json != '[]' AND typeof(j.value) = 'text' AND j.value != ''`); err != nil {
+			return fmt.Errorf("backfill task input artifacts: %w", err)
+		}
+		if _, err := db.Exec(`INSERT OR IGNORE INTO task_artifacts (artifact_id, task_id)
+			SELECT j.value, t.id FROM tasks t, json_each(t.result_artifact_ids_json) j
+			WHERE t.result_artifact_ids_json != '[]' AND typeof(j.value) = 'text' AND j.value != ''`); err != nil {
+			return fmt.Errorf("backfill task result artifacts: %w", err)
+		}
+		if _, err := db.Exec(`INSERT OR IGNORE INTO task_artifacts (artifact_id, task_id)
+			SELECT j.value, m.task_id FROM task_messages m, json_each(m.artifact_ids_json) j
+			WHERE m.artifact_ids_json != '[]' AND typeof(j.value) = 'text' AND j.value != ''`); err != nil {
+			return fmt.Errorf("backfill message artifacts: %w", err)
+		}
+		if _, err := db.Exec(`PRAGMA user_version = 2`); err != nil {
+			return fmt.Errorf("set schema version: %w", err)
+		}
+	}
 	return nil
 }
 

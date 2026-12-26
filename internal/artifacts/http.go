@@ -71,14 +71,20 @@ func (m *Manager) handleArtifactsRoot(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusRequestEntityTooLarge, map[string]any{"error": "file exceeds 32 MiB single upload limit; use /artifacts/uploads for chunked upload"})
 		return
 	}
-	// Pre-check disk quota before streaming up to 32 MiB onto disk.
-	estBytes := int64(1)
-	if r.ContentLength > 0 {
-		estBytes = min(r.ContentLength, maxSingleUploadBytes)
-	}
-	if err := m.checkDiskQuota(estBytes); err != nil {
-		writeJSON(w, http.StatusInsufficientStorage, map[string]any{"error": err.Error()})
-		return
+	// Query remaining disk quota once so streaming reads stop at remainingQuota even for chunked requests
+	// without false-rejecting valid files due to multipart framing overhead.
+	remainingQuota := int64(-1)
+	if m.cfg.MaxArtifactDiskBytes > 0 {
+		used, qErr := m.store.TotalStorageBytes()
+		if qErr != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "storage quota check failed"})
+			return
+		}
+		remainingQuota = m.cfg.MaxArtifactDiskBytes - used
+		if remainingQuota <= 0 {
+			writeJSON(w, http.StatusInsufficientStorage, map[string]any{"error": fmt.Sprintf("%s (%d/%d bytes)", store.ErrQuotaExceeded, used, m.cfg.MaxArtifactDiskBytes)})
+			return
+		}
 	}
 
 	r.Body = http.MaxBytesReader(w, r.Body, maxSingleUploadBytes+multipartOverheadBytes)
@@ -137,9 +143,13 @@ func (m *Manager) handleArtifactsRoot(w http.ResponseWriter, r *http.Request) {
 				writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "failed to create temp file"})
 				return
 			}
+			streamCap := int64(maxSingleUploadBytes)
+			if remainingQuota > 0 && remainingQuota < streamCap {
+				streamCap = remainingQuota
+			}
 			h := sha256.New()
 			sniff := &limitedCollector{max: sniffWindow}
-			n, cErr := io.Copy(io.MultiWriter(dst, h, sniff), io.LimitReader(part, maxSingleUploadBytes+1))
+			n, cErr := io.Copy(io.MultiWriter(dst, h, sniff), io.LimitReader(part, streamCap+1))
 			closeErr := dst.Close()
 			_ = part.Close()
 			if cErr != nil || closeErr != nil {
@@ -155,6 +165,10 @@ func (m *Manager) handleArtifactsRoot(w http.ResponseWriter, r *http.Request) {
 				writeJSON(w, http.StatusRequestEntityTooLarge, map[string]any{"error": "file exceeds 32 MiB single upload limit; use /artifacts/uploads for chunked upload"})
 				return
 			}
+			if remainingQuota > 0 && n > remainingQuota {
+				writeJSON(w, http.StatusInsufficientStorage, map[string]any{"error": store.ErrQuotaExceeded.Error()})
+				return
+			}
 			written = n
 			sniffBuf = sniff.buf
 			actualSHA = hex.EncodeToString(h.Sum(nil))
@@ -165,6 +179,10 @@ func (m *Manager) handleArtifactsRoot(w http.ResponseWriter, r *http.Request) {
 
 	if !hasFile || written == 0 {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "missing or empty 'file' form field"})
+		return
+	}
+	if p.ScopedTaskID != "" && taskID != p.ScopedTaskID {
+		writeJSON(w, http.StatusForbidden, map[string]any{"error": "forbidden task_id for task-scoped token"})
 		return
 	}
 	if err := m.ValidateTaskForRole(taskID, p.Role); err != nil {
@@ -264,7 +282,7 @@ func (m *Manager) handleArtifactDownload(w http.ResponseWriter, r *http.Request)
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "internal storage error"})
 		return
 	}
-	if !sigOK && !m.store.CanRoleAccessArtifact(art, principal.Role) {
+	if !sigOK && (!m.store.CanRoleAccessArtifact(art, principal.Role) || (principal.ScopedTaskID != "" && art.TaskID != principal.ScopedTaskID)) {
 		writeJSON(w, http.StatusForbidden, map[string]any{"error": "forbidden"})
 		return
 	}

@@ -112,14 +112,14 @@ func (m *Manager) checkDiskQuota(addBytes int64) error {
 // ValidateTaskForRole ensures that an optional task_id exists and is accessible to role.
 func (m *Manager) ValidateTaskForRole(taskID, role string) error {
 	taskID = strings.TrimSpace(taskID)
-	if taskID == "" || role == config.RoleAdmin {
+	if taskID == "" {
 		return nil
 	}
 	t, err := m.store.GetTask(taskID)
 	if err != nil {
 		return fmt.Errorf("invalid task_id")
 	}
-	if t.FromRole != role && t.ToRole != role {
+	if role != config.RoleAdmin && t.FromRole != role && t.ToRole != role {
 		return fmt.Errorf("forbidden task_id")
 	}
 	return nil
@@ -178,8 +178,20 @@ func (m *Manager) SaveReader(ownerRole, taskID, filename, mimeType string, r io.
 	if maxBytes <= 0 || maxBytes > m.cfg.MaxArtifactBytes {
 		maxBytes = m.cfg.MaxArtifactBytes
 	}
-	if err := m.checkDiskQuota(1); err != nil {
-		return nil, err
+	remainingQuota := int64(-1)
+	if m.cfg.MaxArtifactDiskBytes > 0 {
+		used, qErr := m.store.TotalStorageBytes()
+		if qErr != nil {
+			return nil, fmt.Errorf("storage quota check failed")
+		}
+		remainingQuota = m.cfg.MaxArtifactDiskBytes - used
+		if remainingQuota <= 0 {
+			return nil, fmt.Errorf("%w (%d/%d bytes)", store.ErrQuotaExceeded, used, m.cfg.MaxArtifactDiskBytes)
+		}
+	}
+	streamCap := maxBytes
+	if remainingQuota > 0 && remainingQuota < streamCap {
+		streamCap = remainingQuota
 	}
 	tmpPath := filepath.Join(m.cfg.ArtifactDir, "tmp", "stream_"+config.RandomHex(10)+".part")
 	dst, err := os.OpenFile(tmpPath, os.O_CREATE|os.O_WRONLY|os.O_EXCL, 0o600)
@@ -194,10 +206,13 @@ func (m *Manager) SaveReader(ownerRole, taskID, filename, mimeType string, r io.
 
 	h := sha256.New()
 	sniff := &limitedCollector{max: sniffWindow}
-	written, copyErr := io.Copy(io.MultiWriter(dst, h, sniff), io.LimitReader(r, maxBytes+1))
+	written, copyErr := io.Copy(io.MultiWriter(dst, h, sniff), io.LimitReader(r, streamCap+1))
 	closeErr := dst.Close()
 	if copyErr != nil || closeErr != nil || written == 0 || written > maxBytes {
 		return nil, fmt.Errorf("stream artifact failed")
+	}
+	if remainingQuota > 0 && written > remainingQuota {
+		return nil, store.ErrQuotaExceeded
 	}
 	normMIME, ext, ok := normalizeAllowedMIME(mimeType, sniff.buf)
 	if !ok || (imagesOnly && !strings.HasPrefix(normMIME, "image/")) {

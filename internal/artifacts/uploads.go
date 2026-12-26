@@ -69,6 +69,10 @@ func (m *Manager) handleUploadInit(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": fmt.Sprintf("total_size must be 1..%d bytes", m.cfg.MaxArtifactBytes)})
 		return
 	}
+	if p.ScopedTaskID != "" && strings.TrimSpace(in.TaskID) != p.ScopedTaskID {
+		writeJSON(w, http.StatusForbidden, map[string]any{"error": "forbidden task_id for task-scoped token"})
+		return
+	}
 	if err := m.ValidateTaskForRole(in.TaskID, p.Role); err != nil {
 		writeJSON(w, http.StatusForbidden, map[string]any{"error": err.Error()})
 		return
@@ -116,7 +120,7 @@ func (m *Manager) handleUploadByID(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	ip := m.guard.ClientIP(r)
-	if !m.guard.AllowIPRate(ip, "artifact_chunk_ip", 90, 240) {
+	if !m.guard.AllowIPRate(ip, "artifact_chunk_ip", 100, 300) {
 		writeJSON(w, http.StatusTooManyRequests, map[string]any{"error": "rate limit exceeded"})
 		return
 	}
@@ -125,7 +129,7 @@ func (m *Manager) handleUploadByID(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "unauthorized"})
 		return
 	}
-	if !m.guard.AllowRate(p.TokenID, "artifact_upload_chunk", 30, 120) {
+	if !m.guard.AllowRate(p.TokenID, "artifact_upload_chunk", 80, 240) {
 		writeJSON(w, http.StatusTooManyRequests, map[string]any{"error": "upload rate limit exceeded"})
 		return
 	}
@@ -178,6 +182,10 @@ func (m *Manager) handleUploadByID(w http.ResponseWriter, r *http.Request) {
 	}
 	remain := u.TotalSize - u.ReceivedBytes
 	limit := min(remain, maxSingleUploadBytes)
+	if r.ContentLength > limit {
+		writeJSON(w, http.StatusRequestEntityTooLarge, map[string]any{"error": "chunk exceeds allowed chunk/total size"})
+		return
+	}
 	f, err := os.OpenFile(u.TempPath, os.O_WRONLY, 0o600)
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "open temp failed"})
@@ -208,7 +216,7 @@ func (m *Manager) handleUploadByID(w http.ResponseWriter, r *http.Request) {
 		writers = append(writers, sniff)
 	}
 
-	body := http.MaxBytesReader(w, r.Body, limit+1)
+	body := http.MaxBytesReader(w, r.Body, limit)
 	n, err := io.Copy(io.MultiWriter(writers...), body)
 	if err != nil {
 		_ = f.Truncate(offset)
@@ -361,11 +369,16 @@ func (m *Manager) handleUploadComplete(w http.ResponseWriter, r *http.Request, p
 		DiskPath:  finalPath,
 	}
 	if err := m.store.SaveArtifactAtomic(art, m.cfg.MaxArtifactDiskBytes, u.ID); err != nil {
-		_ = os.Remove(finalPath)
-		_ = m.store.DeleteUpload(u.ID)
 		if errors.Is(err, store.ErrQuotaExceeded) {
+			_ = os.Remove(finalPath)
+			_ = m.store.DeleteUpload(u.ID)
 			writeJSON(w, http.StatusInsufficientStorage, map[string]any{"error": err.Error()})
 			return
+		}
+		// Roll back rename on transient DB errors so the client can retry /complete without re-uploading.
+		if rErr := os.Rename(finalPath, u.TempPath); rErr != nil {
+			_ = os.Remove(finalPath)
+			_ = m.store.DeleteUpload(u.ID)
 		}
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "failed to persist artifact"})
 		return

@@ -40,6 +40,9 @@ func (s *Store) CreateTask(in CreateTaskInput) (*Task, bool, error) {
 		if err != nil {
 			return nil, false, fmt.Errorf("parent_task_id %q: %w", in.ParentTaskID, err)
 		}
+		if in.FromRole != config.RoleAdmin && parent.FromRole != in.FromRole && parent.ToRole != in.FromRole {
+			return nil, false, fmt.Errorf("parent_task_id %q: %w", in.ParentTaskID, ErrNotFound)
+		}
 		hopCount = parent.HopCount + 1
 		maxHops := in.MaxHops
 		if maxHops <= 0 {

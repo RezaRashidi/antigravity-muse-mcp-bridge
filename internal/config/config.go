@@ -46,31 +46,32 @@ type TokenRecord struct {
 
 // Config defines runtime settings for the MCP bridge server.
 type Config struct {
-	ListenAddr             string                   `json:"listen_addr"`
-	PublicURL              string                   `json:"public_url"`
-	DBPath                 string                   `json:"db_path"`
-	ArtifactDir            string                   `json:"artifact_dir"`
-	SigningSecret          string                   `json:"signing_secret"`
-	Tokens                 []TokenRecord            `json:"tokens"`
-	AllowedProjects        map[string]ProjectTarget `json:"allowed_projects"`
-	DefaultProjectKey      string                   `json:"default_project_key"`
-	AllowUnscopedWorkspace bool                     `json:"allow_unscoped_workspace,omitempty"`
-	AllowedModels          []string                 `json:"allowed_models,omitempty"`
-	TrustedProxyHeader     string                   `json:"trusted_proxy_header,omitempty"`
-	MaxConcurrentAgy       int                      `json:"max_concurrent_agy"`
-	TaskTimeoutMin         int                      `json:"task_timeout_min"`
-	MaxTaskTotalMin        int                      `json:"max_task_total_min,omitempty"`
-	TaskRetentionDays      int                      `json:"task_retention_days,omitempty"`
-	MaxHops                int                      `json:"max_hops"`
-	MaxArtifactBytes       int64                    `json:"max_artifact_bytes"`
-	ArtifactRetentionDays  int                      `json:"artifact_retention_days"`
-	MaxArtifactDiskBytes   int64                    `json:"max_artifact_disk_bytes"`
-	DaemonURL              string                   `json:"daemon_url"`
-	DaemonCAFile           string                   `json:"daemon_ca_file"`
-	DaemonMediaDir         string                   `json:"daemon_media_dir,omitempty"`
-	AntigravityHome        string                   `json:"antigravity_home"`
-	AllowedUploadDirs      []string                 `json:"allowed_upload_dirs,omitempty"`
-	AutoArchiveDone        bool                     `json:"auto_archive_done"`
+	ListenAddr                 string                   `json:"listen_addr"`
+	PublicURL                  string                   `json:"public_url"`
+	DBPath                     string                   `json:"db_path"`
+	ArtifactDir                string                   `json:"artifact_dir"`
+	SigningSecret              string                   `json:"signing_secret"`
+	Tokens                     []TokenRecord            `json:"tokens"`
+	AllowedProjects            map[string]ProjectTarget `json:"allowed_projects"`
+	DefaultProjectKey          string                   `json:"default_project_key"`
+	AllowUnscopedWorkspace     bool                     `json:"allow_unscoped_workspace,omitempty"`
+	RequireEphemeralTaskTokens bool                     `json:"require_ephemeral_task_tokens,omitempty"`
+	AllowedModels              []string                 `json:"allowed_models,omitempty"`
+	TrustedProxyHeader         string                   `json:"trusted_proxy_header,omitempty"`
+	MaxConcurrentAgy           int                      `json:"max_concurrent_agy"`
+	TaskTimeoutMin             int                      `json:"task_timeout_min"`
+	MaxTaskTotalMin            int                      `json:"max_task_total_min,omitempty"`
+	TaskRetentionDays          int                      `json:"task_retention_days,omitempty"`
+	MaxHops                    int                      `json:"max_hops"`
+	MaxArtifactBytes           int64                    `json:"max_artifact_bytes"`
+	ArtifactRetentionDays      int                      `json:"artifact_retention_days"`
+	MaxArtifactDiskBytes       int64                    `json:"max_artifact_disk_bytes"`
+	DaemonURL                  string                   `json:"daemon_url"`
+	DaemonCAFile               string                   `json:"daemon_ca_file"`
+	DaemonMediaDir             string                   `json:"daemon_media_dir,omitempty"`
+	AntigravityHome            string                   `json:"antigravity_home"`
+	AllowedUploadDirs          []string                 `json:"allowed_upload_dirs,omitempty"`
+	AutoArchiveDone            bool                     `json:"auto_archive_done"`
 }
 
 // DefaultConfig returns secure defaults for local/VPS deployment.
@@ -109,6 +110,14 @@ func Load(path string) (*Config, error) {
 		return nil, fmt.Errorf("parse config %s: %w", path, err)
 	}
 	cfg.ApplyDefaults()
+	// Support systemd LoadCredential=signing_secret:... without keeping the key in config.json.
+	if credDir := strings.TrimSpace(os.Getenv("CREDENTIALS_DIRECTORY")); credDir != "" {
+		if secretBytes, sErr := os.ReadFile(filepath.Join(credDir, "signing_secret")); sErr == nil {
+			if s := strings.TrimSpace(string(secretBytes)); s != "" {
+				cfg.SigningSecret = s
+			}
+		}
+	}
 	return &cfg, nil
 }
 

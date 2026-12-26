@@ -60,8 +60,13 @@ func (m *Manager) allowedUploadRoots(ownerRole, taskID string) ([]string, error)
 		if t.FromRole != ownerRole && t.ToRole != ownerRole {
 			return nil, fmt.Errorf("forbidden task_id for upload_artifact")
 		}
-		if t.ToRole == config.RoleAntigravity && isSafeConvID(t.AgyConversationID) {
-			roots = append(roots, filepath.Join(brainRoot, t.AgyConversationID))
+		if t.ToRole == config.RoleAntigravity {
+			if t.Status != store.StatusRunning {
+				return nil, fmt.Errorf("task_id must be an active running task for upload_artifact")
+			}
+			if isSafeConvID(t.AgyConversationID) {
+				roots = append(roots, filepath.Join(brainRoot, t.AgyConversationID))
+			}
 		}
 	}
 	roots = append(roots, m.cfg.AllowedUploadDirs...)
@@ -77,44 +82,38 @@ func (m *Manager) saveConfinedFile(ownerRole, taskID, localPath, filename, mimeT
 		return nil, fmt.Errorf("local_path must be an absolute path")
 	}
 	cleanAbs := filepath.Clean(cleaned)
-	if isBlockedLocalPath(cleanAbs) {
-		return nil, fmt.Errorf("local_path is blocked by denylist")
-	}
-	realPath, err := filepath.EvalSymlinks(cleanAbs)
-	if err != nil {
-		return nil, fmt.Errorf("resolve local_path: %w", err)
-	}
-	if isBlockedLocalPath(realPath) {
-		return nil, fmt.Errorf("local_path is blocked by denylist")
-	}
-	if !isAllowedUploadExt(realPath) {
-		return nil, fmt.Errorf("file extension %q is not allowed for local upload", filepath.Ext(realPath))
-	}
-
-	rootDir, relPath, ok := matchConfinedRoot(realPath, roots)
+	// Enforce lexical confinement before any filesystem syscall so out-of-root paths cannot probe host existence.
+	rootDir, relPath, ok := matchLexicalRoot(cleanAbs, roots)
 	if !ok {
-		return nil, fmt.Errorf("local_path is outside allowed artifact directories")
+		return nil, fmt.Errorf("local_path is invalid or outside allowed artifact directories")
+	}
+	confinedPath := filepath.Join(rootDir, relPath)
+	if isBlockedLocalPath(cleanAbs) || isBlockedLocalPath(confinedPath) {
+		return nil, fmt.Errorf("local_path is invalid or outside allowed artifact directories")
+	}
+	if !isAllowedUploadExt(relPath) {
+		return nil, fmt.Errorf("file extension %q is not allowed for local upload", filepath.Ext(relPath))
 	}
 	rootFS, err := os.OpenRoot(rootDir)
 	if err != nil {
-		return nil, fmt.Errorf("open root dir: %w", err)
+		return nil, fmt.Errorf("local_path is invalid or outside allowed artifact directories")
 	}
 	defer rootFS.Close()
 
-	// Reject any symlink component inside rootDir and verify inode identity after Open (TOCTOU-proof).
+	// Reject any symlink component inside rootDir without dereferencing targets, and verify inode after Open.
 	linfo, err := verifyNoSymlinkInRoot(rootFS, relPath)
 	if err != nil {
 		return nil, err
 	}
 	src, err := rootFS.Open(relPath)
 	if err != nil {
-		return nil, fmt.Errorf("open local_path: %w", err)
+		return nil, fmt.Errorf("local_path is invalid or inaccessible")
 	}
 	defer src.Close()
 
 	st, err := src.Stat()
 	if err != nil {
-		return nil, fmt.Errorf("stat local_path: %w", err)
+		return nil, fmt.Errorf("local_path is invalid or inaccessible")
 	}
 	if !st.Mode().IsRegular() || !os.SameFile(linfo, st) {
 		return nil, fmt.Errorf("local_path must be an unchanged regular file")
@@ -136,13 +135,13 @@ func (m *Manager) saveConfinedFile(ownerRole, taskID, localPath, filename, mimeT
 	}
 	reqMIME := strings.TrimSpace(mimeType)
 	if reqMIME == "" {
-		if extMIME := mime.TypeByExtension(strings.ToLower(filepath.Ext(realPath))); extMIME != "" {
+		if extMIME := mime.TypeByExtension(strings.ToLower(filepath.Ext(relPath))); extMIME != "" {
 			reqMIME = extMIME
 		}
 	}
 	normMIME, ext, ok := normalizeAllowedMIME(reqMIME, headBuf[:hn])
 	if !ok || (imagesOnly && !strings.HasPrefix(normMIME, "image/")) {
-		return nil, fmt.Errorf("disallowed mime type for file %q", filepath.Base(realPath))
+		return nil, fmt.Errorf("disallowed mime type for file %q", filepath.Base(relPath))
 	}
 
 	id := "art_" + config.RandomHex(10)
@@ -160,7 +159,7 @@ func (m *Manager) saveConfinedFile(ownerRole, taskID, localPath, filename, mimeT
 	}
 
 	if strings.TrimSpace(filename) == "" {
-		filename = filepath.Base(realPath)
+		filename = filepath.Base(relPath)
 	}
 	art := store.Artifact{
 		ID:        id,
@@ -195,7 +194,7 @@ func verifyNoSymlinkInRoot(rootFS *os.Root, relPath string) (os.FileInfo, error)
 		}
 		info, err := rootFS.Lstat(cur)
 		if err != nil {
-			return nil, fmt.Errorf("lstat local_path: %w", err)
+			return nil, fmt.Errorf("local_path is invalid or inaccessible")
 		}
 		if info.Mode()&os.ModeSymlink != 0 {
 			return nil, fmt.Errorf("symlinks are not permitted inside upload root")
@@ -211,20 +210,26 @@ func verifyNoSymlinkInRoot(rootFS *os.Root, relPath string) (os.FileInfo, error)
 	return last, nil
 }
 
-func matchConfinedRoot(realPath string, roots []string) (string, string, bool) {
+func matchLexicalRoot(cleanAbs string, roots []string) (string, string, bool) {
 	for _, root := range roots {
 		root = strings.TrimSpace(root)
 		if root == "" {
 			continue
 		}
-		if resolvedRoot, err := filepath.EvalSymlinks(filepath.Clean(root)); err == nil {
-			root = resolvedRoot
-		} else {
-			root = filepath.Clean(root)
+		cleanRoot := filepath.Clean(root)
+		resolvedRoot := cleanRoot
+		candidates := []string{cleanRoot}
+		if r, err := filepath.EvalSymlinks(cleanRoot); err == nil {
+			resolvedRoot = r
+			if r != cleanRoot {
+				candidates = append(candidates, r)
+			}
 		}
-		rel, err := filepath.Rel(root, realPath)
-		if err == nil && rel != "." && rel != ".." && !strings.HasPrefix(rel, ".."+string(os.PathSeparator)) {
-			return root, rel, true
+		for _, cand := range candidates {
+			rel, err := filepath.Rel(cand, cleanAbs)
+			if err == nil && rel != "." && rel != ".." && !strings.HasPrefix(rel, ".."+string(os.PathSeparator)) {
+				return resolvedRoot, rel, true
+			}
 		}
 	}
 	return "", "", false

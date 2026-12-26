@@ -35,10 +35,15 @@ esac
 
 asset="${BIN_NAME}-${os}-${arch}"
 if [ "$VERSION" = "latest" ]; then
-  base_url="https://github.com/${REPO}/releases/latest/download"
-else
-  base_url="https://github.com/${REPO}/releases/download/${VERSION}"
+  # Resolve 'latest' once to a pinned release tag so binary and checksums.txt always match atomically.
+  resolved_url="$(curl -fsSLI --proto '=https' --proto-redir '=https' --tlsv1.2 -o /dev/null -w '%{url_effective}' "https://github.com/${REPO}/releases/latest")"
+  VERSION="${resolved_url##*/}"
+  if ! printf '%s' "$VERSION" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+([.-][A-Za-z0-9]+)?$'; then
+    echo "Failed to resolve latest release tag (got: ${VERSION})" >&2
+    exit 1
+  fi
 fi
+base_url="https://github.com/${REPO}/releases/download/${VERSION}"
 
 tmpdir="$(mktemp -d)"
 staged=""
