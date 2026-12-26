@@ -671,6 +671,8 @@ func TestWaitTaskResultInstantWakeup(t *testing.T) {
 	}()
 
 	time.Sleep(100 * time.Millisecond)
+	_, _ = h.store.ClaimNextQueuedTask(config.RoleAntigravity, "agy-bridge", 180)
+	_, _ = h.store.ClaimNextQueuedTask(config.RoleAntigravity, "agy-bridge", 180)
 	_, dl2 := h.callMCP(t, h.agyToken, "", "", map[string]any{
 		"jsonrpc": "2.0", "id": 46, "method": "tools/call",
 		"params": map[string]any{"name": "deliver_result", "arguments": map[string]any{"task_id": newID, "status": "done", "summary": "fast story"}},
