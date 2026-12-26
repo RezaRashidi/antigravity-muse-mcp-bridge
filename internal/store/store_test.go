@@ -61,4 +61,23 @@ func TestClaimExcludingAndAsyncAuditFlush(t *testing.T) {
 	if err != nil || stMap[t1.ID].Status != StatusQueued || stMap[t2.ID].Status != StatusRunning {
 		t.Fatalf("unexpected GetTaskStatusesByIDs result: %+v err=%v", stMap, err)
 	}
+
+	// DeliverResultIfRunning must NEVER overwrite needs_input (protects requires_human_approval from watchdog races).
+	if _, err := st.RequestInput(t2.ID, config.RoleAntigravity, "approve deploy?", true); err != nil {
+		t.Fatal(err)
+	}
+	if delivered, err := st.DeliverResultIfRunning(t2.ID, StatusDone, "spoof"); err != nil || delivered {
+		t.Fatalf("DeliverResultIfRunning must not overwrite needs_input, got delivered=%v err=%v", delivered, err)
+	}
+
+	// Canonical idempotency hash ignores JSON key order / whitespace differences yet rejects changed model.
+	if _, _, err := st.CreateTask(CreateTaskInput{FromRole: config.RoleMuse, ToRole: config.RoleAntigravity, Kind: "general", Prompt: "p", Params: []byte(`{"b":2, "a":1}`), IdempotencyKey: "canon1"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, dedup, err := st.CreateTask(CreateTaskInput{FromRole: config.RoleMuse, ToRole: config.RoleAntigravity, Kind: "general", Prompt: "p", Params: []byte(`{"a":1,"b":2}`), IdempotencyKey: "canon1"}); err != nil || !dedup {
+		t.Fatalf("equivalent JSON params must deduplicate, got dedup=%v err=%v", dedup, err)
+	}
+	if _, _, err := st.CreateTask(CreateTaskInput{FromRole: config.RoleMuse, ToRole: config.RoleAntigravity, Kind: "general", Prompt: "p", Params: []byte(`{"a":1,"b":2}`), Model: "flash", IdempotencyKey: "canon1"}); err != ErrIdempotencyConflict {
+		t.Fatalf("changed model with same idempotency_key must return ErrIdempotencyConflict, got %v", err)
+	}
 }

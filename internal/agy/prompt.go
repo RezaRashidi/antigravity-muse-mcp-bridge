@@ -19,7 +19,12 @@ var (
 	reExternalTag = regexp.MustCompile(`(?i)</?\s*(?:external_task|operator_notes|user_request|system_message|system|identity|developer|instructions|user_information|tool_call|additional_metadata|rule)\b`)
 	reSafeBranch  = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._/-]{0,119}$`)
 	reSafeModel   = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]{0,63}$`)
+	reSafeConvID  = regexp.MustCompile(`^[A-Za-z0-9_-]{1,128}$`)
 )
+
+func isSafeConvID(id string) bool {
+	return reSafeConvID.MatchString(id)
+}
 
 func sanitizeUntrustedText(s string) string {
 	return reExternalTag.ReplaceAllStringFunc(s, func(m string) string {
@@ -52,7 +57,7 @@ func (b *Bridge) buildSafePrompt(t *store.Task) string {
 	cfg := b.cfgNow()
 	if cfg.RequireEphemeralTaskTokens && b.guard != nil {
 		ttl := time.Duration(max(cfg.MaxTaskTotalMin, 30)) * time.Minute
-		if tok := b.guard.MintTaskToken(t.ID, ttl); tok != "" {
+		if tok := b.guard.MintTaskTokenWithGen(t.ID, t.RunGen, ttl); tok != "" {
 			sb.WriteString("EPHEMERAL TASK TOKEN (scoped strictly to " + t.ID + ", expires in " + ttl.String() + "): " + tok + "\n\n")
 		}
 	}

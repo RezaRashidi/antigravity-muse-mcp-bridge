@@ -1,0 +1,246 @@
+package store
+
+import (
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"strings"
+
+	"agy-muse-mcp/internal/config"
+)
+
+// GetTask loads one task by ID.
+func (s *Store) GetTask(id string) (*Task, error) {
+	row := s.rdb.QueryRow(taskSelectSQL+` WHERE id=?`, id)
+	t, err := scanTask(row)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	return t, err
+}
+
+// TaskStatusRow is a lightweight status projection for wait_task_result polling.
+type TaskStatusRow struct {
+	ID       string
+	FromRole string
+	ToRole   string
+	Status   string
+}
+
+// GetTaskStatusesByIDs reads only role and status columns without loading multi-KB prompt/summary blobs.
+func (s *Store) GetTaskStatusesByIDs(ids []string) (map[string]TaskStatusRow, error) {
+	out := make(map[string]TaskStatusRow, len(ids))
+	if len(ids) == 0 {
+		return out, nil
+	}
+	placeholders := strings.TrimRight(strings.Repeat("?,", len(ids)), ",")
+	args := make([]any, len(ids))
+	for i, id := range ids {
+		args[i] = id
+	}
+	// #nosec G202 -- placeholder string contains only "?,..." tokens; values are bound parameters.
+	rows, err := s.rdb.Query(`SELECT id, from_role, to_role, status FROM tasks WHERE id IN (`+placeholders+`)`, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var r TaskStatusRow
+		if sErr := rows.Scan(&r.ID, &r.FromRole, &r.ToRole, &r.Status); sErr != nil {
+			return nil, sErr
+		}
+		out[r.ID] = r
+	}
+	return out, rows.Err()
+}
+
+// GetTasksByIDs loads up to len(ids) tasks in a single query.
+func (s *Store) GetTasksByIDs(ids []string) (map[string]*Task, error) {
+	out := make(map[string]*Task, len(ids))
+	if len(ids) == 0 {
+		return out, nil
+	}
+	placeholders := strings.TrimRight(strings.Repeat("?,", len(ids)), ",")
+	args := make([]any, len(ids))
+	for i, id := range ids {
+		args[i] = id
+	}
+	// #nosec G202 -- placeholder string contains only "?,..." tokens; values are bound parameters.
+	rows, err := s.rdb.Query(taskSelectSQL+` WHERE id IN (`+placeholders+`)`, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		t, sErr := scanTask(rows)
+		if sErr != nil {
+			return nil, sErr
+		}
+		out[t.ID] = t
+	}
+	return out, rows.Err()
+}
+
+// ListTasks returns tasks matching optional filters ordered newest-first.
+func (s *Store) ListTasks(toRole, fromRole, status, kind string, limit int) ([]*Task, error) {
+	return s.listTasksInternal("", toRole, fromRole, status, kind, limit, false)
+}
+
+// ListRunningTasks returns running tasks ordered oldest-first so stuck tasks never hide behind newer ones.
+func (s *Store) ListRunningTasks(toRole string, limit int) ([]*Task, error) {
+	if limit <= 0 || limit > 500 {
+		limit = 500
+	}
+	return s.listTasksInternal("", toRole, "", StatusRunning, "", limit, true)
+}
+
+// ListTasksSummaryScoped returns compact TaskSummary rows using SQLite substr() without loading multi-KB blobs.
+func (s *Store) ListTasksSummaryScoped(actorRole, direction, status, kind string, limit int) ([]TaskSummary, error) {
+	toRole, fromRole, eitherRole := "", "", ""
+	if actorRole != config.RoleAdmin {
+		switch strings.ToLower(strings.TrimSpace(direction)) {
+		case "inbox":
+			toRole = actorRole
+		case "outbox":
+			fromRole = actorRole
+		default:
+			eitherRole = actorRole
+		}
+	}
+	if limit <= 0 {
+		limit = 25
+	} else if limit > 50 {
+		limit = 50
+	}
+	var conds []string
+	var args []any
+	if eitherRole != "" {
+		conds = append(conds, "(to_role=? OR from_role=?)")
+		args = append(args, eitherRole, eitherRole)
+	}
+	if toRole != "" {
+		conds = append(conds, "to_role=?")
+		args = append(args, toRole)
+	}
+	if fromRole != "" {
+		conds = append(conds, "from_role=?")
+		args = append(args, fromRole)
+	}
+	if status != "" {
+		conds = append(conds, "status=?")
+		args = append(args, status)
+	}
+	if kind != "" {
+		conds = append(conds, "kind=?")
+		args = append(args, kind)
+	}
+	q := `SELECT id, parent_task_id, from_role, to_role, kind, status,
+		substr(prompt, 1, 201), substr(summary, 1, 201),
+		project_key, git_branch, model, requires_human_approval,
+		result_artifact_ids_json, error_msg, created_at, updated_at
+		FROM tasks`
+	if len(conds) > 0 {
+		q += " WHERE " + strings.Join(conds, " AND ")
+	}
+	q += " ORDER BY created_at DESC LIMIT ?"
+	args = append(args, limit)
+	rows, err := s.rdb.Query(q, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []TaskSummary
+	for rows.Next() {
+		var ts TaskSummary
+		var reqHuman int
+		var resArtStr string
+		if sErr := rows.Scan(
+			&ts.ID, &ts.ParentTaskID, &ts.FromRole, &ts.ToRole, &ts.Kind, &ts.Status,
+			&ts.PromptPreview, &ts.SummaryPreview,
+			&ts.ProjectKey, &ts.GitBranch, &ts.Model, &reqHuman,
+			&resArtStr, &ts.ErrorMsg, &ts.CreatedAt, &ts.UpdatedAt,
+		); sErr != nil {
+			return nil, sErr
+		}
+		ts.RequiresHumanApproval = reqHuman != 0
+		if len([]rune(ts.PromptPreview)) > 200 {
+			ts.PromptPreview = string([]rune(ts.PromptPreview)[:200]) + "..."
+		}
+		if len([]rune(ts.SummaryPreview)) > 200 {
+			ts.SummaryPreview = string([]rune(ts.SummaryPreview)[:200]) + "..."
+		}
+		_ = json.Unmarshal([]byte(resArtStr), &ts.ResultArtifactIDs)
+		out = append(out, ts)
+	}
+	return out, rows.Err()
+}
+
+// ListTasksScoped enforces role isolation so non-admin callers only see tasks they sent or received.
+func (s *Store) ListTasksScoped(actorRole, direction, status, kind string, limit int) ([]*Task, error) {
+	toRole, fromRole, eitherRole := "", "", ""
+	if actorRole != config.RoleAdmin {
+		switch strings.ToLower(strings.TrimSpace(direction)) {
+		case "inbox":
+			toRole = actorRole
+		case "outbox":
+			fromRole = actorRole
+		default:
+			eitherRole = actorRole
+		}
+	}
+	return s.listTasksInternal(eitherRole, toRole, fromRole, status, kind, limit, false)
+}
+
+func (s *Store) listTasksInternal(eitherRole, toRole, fromRole, status, kind string, limit int, oldestFirst bool) ([]*Task, error) {
+	if limit <= 0 {
+		limit = 25
+	} else if !oldestFirst && limit > 50 {
+		limit = 50
+	}
+	var conds []string
+	var args []any
+	if eitherRole != "" {
+		conds = append(conds, "(to_role=? OR from_role=?)")
+		args = append(args, eitherRole, eitherRole)
+	}
+	if toRole != "" {
+		conds = append(conds, "to_role=?")
+		args = append(args, toRole)
+	}
+	if fromRole != "" {
+		conds = append(conds, "from_role=?")
+		args = append(args, fromRole)
+	}
+	if status != "" {
+		conds = append(conds, "status=?")
+		args = append(args, status)
+	}
+	if kind != "" {
+		conds = append(conds, "kind=?")
+		args = append(args, kind)
+	}
+	q := taskSelectSQL
+	if len(conds) > 0 {
+		q += " WHERE " + strings.Join(conds, " AND ")
+	}
+	if oldestFirst {
+		q += " ORDER BY created_at ASC LIMIT ?"
+	} else {
+		q += " ORDER BY created_at DESC LIMIT ?"
+	}
+	args = append(args, limit)
+	rows, err := s.rdb.Query(q, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []*Task
+	for rows.Next() {
+		t, sErr := scanTask(rows)
+		if sErr != nil {
+			return nil, sErr
+		}
+		out = append(out, t)
+	}
+	return out, rows.Err()
+}

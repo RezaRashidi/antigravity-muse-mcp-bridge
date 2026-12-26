@@ -62,6 +62,7 @@ type Task struct {
 	LeaseExpiresAt        int64           `json:"lease_expires_at,omitempty"`
 	DispatchAttempts      int             `json:"-"`
 	NextDispatchAt        int64           `json:"-"`
+	RunGen                int             `json:"-"`
 	StartedAt             string          `json:"started_at,omitempty"`
 	Summary               string          `json:"summary,omitempty"`
 	ResultArtifactIDs     []string        `json:"result_artifact_ids,omitempty"`

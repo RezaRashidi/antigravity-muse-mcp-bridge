@@ -79,11 +79,17 @@ func (m *Manager) cfgNow() *config.Config {
 	return m.cfgPtr.Load()
 }
 
-// UpdateConfig atomically swaps the live runtime configuration snapshot.
+// UpdateConfig atomically swaps the live runtime configuration snapshot and ensures storage subdirs exist.
 func (m *Manager) UpdateConfig(cfg *config.Config) {
-	if cfg != nil {
-		m.cfgPtr.Store(cfg)
+	if cfg == nil {
+		return
 	}
+	old := m.cfgPtr.Load()
+	if old == nil || old.ArtifactDir != cfg.ArtifactDir {
+		_ = os.MkdirAll(filepath.Join(cfg.ArtifactDir, "files"), 0o700)
+		_ = os.MkdirAll(filepath.Join(cfg.ArtifactDir, "tmp"), 0o700)
+	}
+	m.cfgPtr.Store(cfg)
 }
 
 func (m *Manager) lockUpload(id string) func() {

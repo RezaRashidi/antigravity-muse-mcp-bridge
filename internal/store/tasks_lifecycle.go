@@ -34,8 +34,15 @@ func (s *Store) HeartbeatTask(taskID, actorRole, note string, leaseSec int) (*Ta
 		leaseSec = 180
 	}
 	exp := time.Now().Add(time.Duration(leaseSec) * time.Second).Unix()
-	res, err := s.wdb.Exec(`UPDATE tasks SET lease_expires_at=MAX(lease_expires_at, ?), updated_at=? WHERE id=? AND to_role=? AND status=?`,
-		exp, nowRFC3339(), taskID, actorRole, StatusRunning)
+	var res sql.Result
+	var err error
+	if actorRole == config.RoleAdmin {
+		res, err = s.wdb.Exec(`UPDATE tasks SET lease_expires_at=MAX(lease_expires_at, ?), updated_at=? WHERE id=? AND status=?`,
+			exp, nowRFC3339(), taskID, StatusRunning)
+	} else {
+		res, err = s.wdb.Exec(`UPDATE tasks SET lease_expires_at=MAX(lease_expires_at, ?), updated_at=? WHERE id=? AND to_role=? AND status=?`,
+			exp, nowRFC3339(), taskID, actorRole, StatusRunning)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -61,8 +68,14 @@ func (s *Store) RequestInput(taskID, actorRole, question string, requiresHuman b
 	defer func() { _ = tx.Rollback() }()
 
 	now := nowRFC3339()
-	res, err := tx.Exec(`UPDATE tasks SET status=?, question=?, requires_human_approval=?, human_approved=NULL, lease_expires_at=0, updated_at=? WHERE id=? AND to_role=? AND status IN (?, ?)`,
-		StatusNeedsInput, question, reqInt, now, taskID, actorRole, StatusRunning, StatusQueued)
+	var res sql.Result
+	if actorRole == config.RoleAdmin {
+		res, err = tx.Exec(`UPDATE tasks SET status=?, question=?, requires_human_approval=?, human_approved=NULL, lease_expires_at=0, updated_at=? WHERE id=? AND status IN (?, ?)`,
+			StatusNeedsInput, question, reqInt, now, taskID, StatusRunning, StatusQueued)
+	} else {
+		res, err = tx.Exec(`UPDATE tasks SET status=?, question=?, requires_human_approval=?, human_approved=NULL, lease_expires_at=0, updated_at=? WHERE id=? AND to_role=? AND status IN (?, ?)`,
+			StatusNeedsInput, question, reqInt, now, taskID, actorRole, StatusRunning, StatusQueued)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -129,6 +142,28 @@ func (s *Store) ApproveHumanTask(taskID string, approved bool, note string) (*Ta
 	}
 	s.Notify("task:" + taskID)
 	return s.GetTask(taskID)
+}
+
+// DeliverResultIfRunning atomically finalizes a task ONLY if it is still in StatusRunning,
+// so background watchdogs can never overwrite needs_input (or bypass requires_human_approval) or queued states.
+func (s *Store) DeliverResultIfRunning(taskID, status, summary string) (bool, error) {
+	if status != StatusDone && status != StatusFailed {
+		return false, fmt.Errorf("%w: status must be done or failed", ErrInvalidTransition)
+	}
+	errMsg := ""
+	if status == StatusFailed {
+		errMsg = summary
+	}
+	res, err := s.wdb.Exec(`UPDATE tasks SET status=?, summary=?, error_msg=?, lease_expires_at=0, updated_at=? WHERE id=? AND status=?`,
+		status, summary, errMsg, nowRFC3339(), taskID, StatusRunning)
+	if err != nil {
+		return false, err
+	}
+	aff, _ := res.RowsAffected()
+	if aff > 0 {
+		s.Notify("task:" + taskID)
+	}
+	return aff > 0, nil
 }
 
 // DeliverResult finalizes a non-terminal task as done or failed without bypassing human approval locks.

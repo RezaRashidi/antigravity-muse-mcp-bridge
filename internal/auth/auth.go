@@ -10,7 +10,6 @@ import (
 	"net/http"
 	"net/url"
 	"regexp"
-	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -59,6 +58,7 @@ type originPolicy struct {
 
 type taskActiveEntry struct {
 	active    bool
+	runGen    int
 	expiresAt time.Time
 }
 
@@ -69,6 +69,7 @@ type Guard struct {
 	signState        atomic.Pointer[signingState]
 	requireEphemeral atomic.Bool
 	taskActiveFn     atomic.Pointer[func(string) bool]
+	taskGenFn        atomic.Pointer[func(string) (int, bool)]
 	taskActiveCache  *lru.Cache[string, taskActiveEntry]
 
 	tokenMu sync.RWMutex
@@ -106,7 +107,11 @@ func buildOriginPolicy(cfg *config.Config) *originPolicy {
 	}
 	proxyHdr := strings.ToLower(strings.TrimSpace(cfg.TrustedProxyHeader))
 	if proxyHdr == "" {
-		proxyHdr = "x-forwarded-for"
+		if allowLoopback {
+			proxyHdr = "none"
+		} else {
+			proxyHdr = "x-forwarded-for"
+		}
 	}
 	return &originPolicy{
 		allowedOrigins:     origins,
@@ -134,7 +139,7 @@ func NewGuard(cfg *config.Config) *Guard {
 		waitConcurrency:  map[string]int{},
 	}
 	g.policy.Store(buildOriginPolicy(cfg))
-	g.signState.Store(buildSigningState(cfg.SigningSecret, cfg.SigningKeyID, cfg.PreviousSigningSecret, cfg.PreviousSigningKeyID))
+	g.signState.Store(buildSigningState(cfg.SigningSecret, cfg.PreviousSigningSecret))
 	g.requireEphemeral.Store(cfg.RequireEphemeralTaskTokens)
 	return g
 }
@@ -145,7 +150,7 @@ func (g *Guard) ReloadPolicy(cfg *config.Config) {
 	g.policy.Store(buildOriginPolicy(cfg))
 	g.requireEphemeral.Store(cfg.RequireEphemeralTaskTokens)
 	if strings.TrimSpace(cfg.SigningSecret) != "" {
-		g.signState.Store(buildSigningState(cfg.SigningSecret, cfg.SigningKeyID, cfg.PreviousSigningSecret, cfg.PreviousSigningKeyID))
+		g.signState.Store(buildSigningState(cfg.SigningSecret, cfg.PreviousSigningSecret))
 	}
 }
 
@@ -156,6 +161,16 @@ func (g *Guard) SetTaskActiveChecker(fn func(taskID string) bool) {
 		return
 	}
 	g.taskActiveFn.Store(&fn)
+	g.taskActiveCache.Purge()
+}
+
+// SetTaskRunGenChecker registers a generation-aware callback so re-dispatched tasks invalidate prior amt.* tokens.
+func (g *Guard) SetTaskRunGenChecker(fn func(taskID string) (runGen int, active bool)) {
+	if fn == nil {
+		g.taskGenFn.Store(nil)
+		return
+	}
+	g.taskGenFn.Store(&fn)
 	g.taskActiveCache.Purge()
 }
 
@@ -200,76 +215,26 @@ func (g *Guard) ReloadTokens(tokens []config.TokenRecord) {
 	g.tokenMu.Unlock()
 }
 
-// MintTaskToken issues a short-lived HMAC-SHA256 Bearer token scoped strictly to one Antigravity task.
-func (g *Guard) MintTaskToken(taskID string, ttl time.Duration) string {
-	taskID = strings.TrimSpace(taskID)
-	if !reSafeTaskID.MatchString(taskID) {
-		return ""
-	}
-	if ttl <= 0 {
-		ttl = 30 * time.Minute
-	}
-	exp := strconv.FormatInt(time.Now().Add(ttl).Unix(), 10)
-	nonce := config.RandomHex(6)
-	sig := g.SignDomain(DomainTaskTok, "ephem-task:"+taskID+":"+exp+":"+nonce, 32)
-	if sig == "" {
-		return ""
-	}
-	return "amt." + taskID + "." + exp + "." + nonce + "." + sig
-}
-
-func (g *Guard) isTaskActive(taskID string) bool {
-	fnPtr := g.taskActiveFn.Load()
-	if fnPtr == nil {
-		return true
-	}
-	now := time.Now()
-	if ent, ok := g.taskActiveCache.Get(taskID); ok && now.Before(ent.expiresAt) {
-		return ent.active
-	}
-	active := (*fnPtr)(taskID)
-	g.taskActiveCache.Add(taskID, taskActiveEntry{active: active, expiresAt: now.Add(taskActiveCacheTTL)})
-	return active
-}
-
-func (g *Guard) verifyTaskToken(raw string) (Principal, bool) {
-	if !strings.HasPrefix(raw, "amt.") {
-		return Principal{}, false
-	}
-	parts := strings.Split(raw, ".")
-	if len(parts) != 5 || !reSafeTaskID.MatchString(parts[1]) {
-		return Principal{}, false
-	}
-	expUnix, err := strconv.ParseInt(parts[2], 10, 64)
-	if err != nil || time.Now().Unix() > expUnix {
-		return Principal{}, false
-	}
-	if !g.VerifyDomain(DomainTaskTok, "ephem-task:"+parts[1]+":"+parts[2]+":"+parts[3], parts[4], 32) {
-		return Principal{}, false
-	}
-	if !g.isTaskActive(parts[1]) {
-		return Principal{}, false
-	}
-	return Principal{
-		TokenID:      "ephem:" + parts[1],
-		Role:         config.RoleAntigravity,
-		Label:        "ephemeral-task",
-		ScopedTaskID: parts[1],
-	}, true
-}
-
 // Authenticate validates Bearer tokens (static SHA-256 hashed or ephemeral task-scoped HMAC) in constant time.
 func (g *Guard) Authenticate(r *http.Request) (Principal, bool) {
+	p, ok, _ := g.AuthenticateDetailed(r)
+	return p, ok
+}
+
+// AuthenticateDetailed additionally reports staleValidSig=true when an ephemeral amt.* token had a valid
+// cryptographic signature but expired or left running (avoiding loopback self-DoS lockouts on retries).
+func (g *Guard) AuthenticateDetailed(r *http.Request) (p Principal, ok bool, staleValidSig bool) {
 	hdr := strings.TrimSpace(r.Header.Get("Authorization"))
 	if len(hdr) < 8 || !strings.EqualFold(hdr[:7], "Bearer ") {
-		return Principal{}, false
+		return Principal{}, false, false
 	}
 	raw := strings.TrimSpace(hdr[7:])
 	if raw == "" {
-		return Principal{}, false
+		return Principal{}, false, false
 	}
 	if strings.HasPrefix(raw, "amt.") {
-		return g.verifyTaskToken(raw)
+		p, ok, sigValid := g.verifyTaskToken(raw)
+		return p, ok, !ok && sigValid
 	}
 	gotHash := sha256.Sum256([]byte(raw))
 
@@ -283,12 +248,12 @@ func (g *Guard) Authenticate(r *http.Request) (Principal, bool) {
 	}
 	g.tokenMu.RUnlock()
 	if matched == nil {
-		return Principal{}, false
+		return Principal{}, false, false
 	}
 	if g.requireEphemeral.Load() && matched.role == config.RoleAntigravity {
-		return Principal{}, false
+		return Principal{}, false, false
 	}
-	return Principal{TokenID: matched.id, Role: matched.role, Label: matched.label}, true
+	return Principal{TokenID: matched.id, Role: matched.role, Label: matched.label}, true, false
 }
 
 func hasProxyHeaders(r *http.Request) bool {
@@ -439,7 +404,7 @@ func extractClientIP(r *http.Request, trustedHeader string) string {
 	}
 }
 
-var reSecretPattern = regexp.MustCompile(`(?i)(Bearer\s+[A-Za-z0-9._~+/=-]{8,}|am_(?:mus|ant|adm)_[0-9a-f]{8,}|amt\.[A-Za-z0-9_-]+\.[0-9]+\.[0-9a-f]+\.[0-9a-f]{16,}|ses_[0-9]+_[0-9a-f]+_[0-9a-f]{16,}|"csrfToken"\s*:\s*"[^"]+"|"signing_secret"\s*:\s*"[^"]+"|"previous_signing_secret"\s*:\s*"[^"]+"|"authorization"\s*:\s*"[^"]+"|"?x-antigravity-csrf-token"?\s*[:=]\s*"?[^\s",;]+"?|sig(?:=|%3d)[0-9a-f]{16,}|AIza[0-9A-Za-z_-]{20,}|sk-[0-9A-Za-z_-]{16,}|gh[pousr]_[A-Za-z0-9]{20,}|eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,})`)
+var reSecretPattern = regexp.MustCompile(`(?i)(Bearer\s+[A-Za-z0-9._~+/=-]{8,}|am_(?:mus|ant|adm)_[0-9a-f]{8,}|amt\.[A-Za-z0-9_-]+(?:\.[0-9]+){1,2}\.[0-9a-f]+\.[0-9a-f]{16,}|ses_[0-9]+_[0-9a-f]+_[0-9a-f]{16,}|"csrfToken"\s*:\s*"[^"]+"|"signing_secret"\s*:\s*"[^"]+"|"previous_signing_secret"\s*:\s*"[^"]+"|"authorization"\s*:\s*"[^"]+"|"?x-antigravity-csrf-token"?\s*[:=]\s*"?[^\s",;]+"?|sig(?:=|%3d)[0-9a-f]{16,}|AIza[0-9A-Za-z_-]{20,}|sk-[0-9A-Za-z_-]{16,}|gh[pousr]_[A-Za-z0-9]{20,}|eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,})`)
 
 // Redact strips Bearer tokens, ephemeral task tokens, session IDs, CSRF tokens, HMAC signatures, JWTs, and API keys.
 func Redact(s string) string {

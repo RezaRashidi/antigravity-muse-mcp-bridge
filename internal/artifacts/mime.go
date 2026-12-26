@@ -103,12 +103,13 @@ func earlyChunk0Allowed(mimeType string, sniff []byte) bool {
 		}
 		if base == "application/json" {
 			trimmed := bytes.TrimSpace(sniff)
-			if len(trimmed) > 0 {
-				switch trimmed[0] {
-				case '{', '[', '"', '-', 't', 'f', 'n', '0', '1', '2', '3', '4', '5', '6', '7', '8', '9':
-				default:
-					return false
-				}
+			if len(trimmed) == 0 {
+				return len(sniff) < 32
+			}
+			switch trimmed[0] {
+			case '{', '[', '"', '-', 't', 'f', 'n', '0', '1', '2', '3', '4', '5', '6', '7', '8', '9':
+			default:
+				return false
 			}
 		}
 		return true
@@ -122,8 +123,8 @@ func earlyChunk0Allowed(mimeType string, sniff []byte) bool {
 		det == "application/x-msdownload" {
 		return false
 	}
-	// Reject mismatched binary magic headers as soon as 32 bytes arrive (instead of waiting for 512B).
-	if len(sniff) >= 32 && base != "audio/aac" {
+	// Reject mismatched binary magic headers as soon as 32 bytes arrive (including audio/aac ADTS which needs 7 bytes).
+	if len(sniff) >= 32 {
 		return matchesDetectedAndSafe(base, sniff)
 	}
 	return true

@@ -136,9 +136,15 @@ func TestMIMEHardeningReaperConfinementAndScopedUploadSession(t *testing.T) {
 		}
 	}
 
-	// 8. Early chunk-0 binary magic rejection catches 40-byte fake PNG immediately.
+	// 8. Early chunk-0 binary magic rejection catches 40-byte fake PNG and 40-byte fake AAC / whitespace JSON immediately.
 	if earlyChunk0Allowed("image/png", bytes.Repeat([]byte("A"), 40)) {
 		t.Fatal("earlyChunk0Allowed must reject 40-byte fake PNG")
+	}
+	if earlyChunk0Allowed("audio/aac", bytes.Repeat([]byte("A"), 40)) {
+		t.Fatal("earlyChunk0Allowed must reject 40-byte fake AAC")
+	}
+	if earlyChunk0Allowed("application/json", bytes.Repeat([]byte(" "), 40)) {
+		t.Fatal("earlyChunk0Allowed must reject 40-byte whitespace-only JSON")
 	}
 
 	// 9. Expired signed URLs without Authorization header MUST NOT trigger global IP auth lockout.

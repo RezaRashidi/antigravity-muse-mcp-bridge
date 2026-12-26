@@ -61,6 +61,8 @@ func (b *Bridge) drainPendingCancels(ctx context.Context) {
 // RunScheduler dispatches queued Antigravity tasks concurrently and runs watchdog/cancel retries in a dedicated goroutine.
 func (b *Bridge) RunScheduler(ctx context.Context) {
 	defer b.dispatchWG.Wait()
+	// Reclaim expired leases once deterministically before starting watchdog to avoid startup timeout/requeue races.
+	b.drainQueuedAsync(ctx)
 	b.dispatchWG.Add(1)
 	go func() {
 		defer b.dispatchWG.Done()
@@ -82,13 +84,13 @@ func (b *Bridge) RunScheduler(ctx context.Context) {
 	wakeCh, unsub := b.store.Subscribe(config.RoleAntigravity)
 	defer unsub()
 	for {
-		b.drainQueuedAsync(ctx)
 		select {
 		case <-ctx.Done():
 			return
 		case <-wakeCh:
 		case <-tick.C:
 		}
+		b.drainQueuedAsync(ctx)
 	}
 }
 
@@ -109,7 +111,7 @@ func (b *Bridge) drainQueuedAsync(ctx context.Context) {
 		if err != nil || running >= cfg.MaxConcurrentAgy {
 			return
 		}
-		t, err := b.store.ClaimNextQueuedTask(config.RoleAntigravity, "agy-bridge", cfg.TaskTimeoutMin*60+60)
+		t, err := b.store.ClaimNextQueuedTaskOnly(config.RoleAntigravity, "agy-bridge", cfg.TaskTimeoutMin*60+60)
 		if err != nil || t == nil {
 			return
 		}
@@ -143,7 +145,7 @@ func (b *Bridge) drainQueued(ctx context.Context) {
 		if err != nil || running >= cfg.MaxConcurrentAgy {
 			return
 		}
-		t, err := b.store.ClaimNextQueuedTask(config.RoleAntigravity, "agy-bridge", cfg.TaskTimeoutMin*60+60)
+		t, err := b.store.ClaimNextQueuedTaskOnly(config.RoleAntigravity, "agy-bridge", cfg.TaskTimeoutMin*60+60)
 		if err != nil || t == nil {
 			return
 		}
@@ -231,7 +233,7 @@ func (b *Bridge) dispatchTask(ctx context.Context, t *store.Task) error {
 			ID string `json:"id"`
 		} `json:"conversation"`
 	}
-	if err := json.Unmarshal(out, &resp); err != nil || resp.Conversation.ID == "" {
+	if err := json.Unmarshal(out, &resp); err != nil || !isSafeConvID(resp.Conversation.ID) {
 		return fmt.Errorf("unexpected CreateConversation response")
 	}
 	updated, err := b.store.SetAgyConversationIfRunning(t.ID, resp.Conversation.ID)

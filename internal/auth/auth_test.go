@@ -133,4 +133,32 @@ func TestHostCheckAndAuthFailIsolationAndTaskTokens(t *testing.T) {
 	if passed.Load() > 3 {
 		t.Fatalf("concurrent allowLRU burst race allowed %d requests (expected <= 3)", passed.Load())
 	}
+
+	// 6. Generation-bound amt.* token rejects superseded run_gen and reports staleValidSig=true (no loopback self-DoS).
+	curGen := 1
+	g.SetTaskRunGenChecker(func(id string) (int, bool) { return curGen, id == "tsk_gen1" })
+	genTok := g.MintTaskTokenWithGen("tsk_gen1", 1, 5*time.Minute)
+	genReq := httptest.NewRequest(http.MethodPost, "/mcp", nil)
+	genReq.Header.Set("Authorization", "Bearer "+genTok)
+	if _, ok, _ := g.AuthenticateDetailed(genReq); !ok {
+		t.Fatal("gen=1 token should authenticate while task is on gen=1")
+	}
+	curGen = 2
+	g.InvalidateTaskCache("tsk_gen1")
+	if _, ok, staleValid := g.AuthenticateDetailed(genReq); ok || !staleValid {
+		t.Fatalf("superseded gen=1 token must fail with staleValidSig=true, got ok=%v staleValid=%v", ok, staleValid)
+	}
+
+	// 7. Loopback PublicURL defaults trusted_proxy_header to "none" so X-Forwarded-For cannot be spoofed.
+	loopCfg := config.DefaultConfig()
+	loopCfg.PublicURL = "http://127.0.0.1:43100"
+	loopCfg.TrustedProxyHeader = ""
+	loopCfg.ApplyDefaults()
+	loopGuard := NewGuard(&loopCfg)
+	xffReq := httptest.NewRequest(http.MethodGet, "/", nil)
+	xffReq.RemoteAddr = "127.0.0.1:5555"
+	xffReq.Header.Set("X-Forwarded-For", "8.8.8.8")
+	if got := loopGuard.ClientIP(xffReq); got != "127.0.0.1" {
+		t.Fatalf("loopback PublicURL must not trust X-Forwarded-For by default, got %q", got)
+	}
 }

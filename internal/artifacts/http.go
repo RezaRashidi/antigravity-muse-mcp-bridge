@@ -351,11 +351,9 @@ func (m *Manager) handleArtifactDownload(w http.ResponseWriter, r *http.Request)
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "internal storage error"})
 		return
 	}
-	if sigOK && art.TaskID != "" {
-		if t, tErr := m.store.GetTask(art.TaskID); tErr == nil && t.Status == store.StatusCanceled {
-			writeJSON(w, http.StatusForbidden, map[string]any{"error": "artifact URL revoked for canceled task"})
-			return
-		}
+	if sigOK && m.store.IsArtifactRevokedByCanceledTask(art) {
+		writeJSON(w, http.StatusForbidden, map[string]any{"error": "artifact URL revoked for canceled task"})
+		return
 	}
 	if !sigOK && (!m.store.CanRoleAccessArtifact(art, principal.Role) || (principal.ScopedTaskID != "" && !m.store.CanTaskAccessArtifact(art, principal.ScopedTaskID))) {
 		writeJSON(w, http.StatusForbidden, map[string]any{"error": "forbidden"})

@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/url"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -106,35 +107,58 @@ func DefaultConfig() Config {
 	}
 }
 
-// Load reads and normalizes a JSON config file.
-func Load(path string) (*Config, error) {
+// LoadRaw reads and normalizes config.json WITHOUT overlaying systemd CREDENTIALS_DIRECTORY.
+// CLI mutation commands (token create/revoke) must use LoadRaw so credentials are never written back to config.json.
+func LoadRaw(path string) (*Config, error) {
 	raw, err := os.ReadFile(path) // #nosec G304 -- explicit CLI config path
 	if err != nil {
 		return nil, fmt.Errorf("read config %s: %w", path, err)
 	}
 	cfg := DefaultConfig()
+	// Clear default TrustedProxyHeader before unmarshal so ApplyDefaults can detect omitted field on loopback URLs.
+	cfg.TrustedProxyHeader = ""
 	if err := json.Unmarshal(raw, &cfg); err != nil {
 		return nil, fmt.Errorf("parse config %s: %w", path, err)
 	}
 	cfg.ApplyDefaults()
-	// Support systemd LoadCredential=signing_secret:... without keeping the key in config.json.
-	// If the credential file exists, fail closed on read errors or empty content instead of silently falling back.
+	return &cfg, nil
+}
+
+func readOptionalCredential(credDir, name string) (string, bool, error) {
+	credPath := filepath.Join(credDir, name)
+	secretBytes, sErr := os.ReadFile(credPath) // #nosec G304 -- systemd CREDENTIALS_DIRECTORY
+	if sErr != nil {
+		if errors.Is(sErr, os.ErrNotExist) {
+			return "", false, nil
+		}
+		return "", false, fmt.Errorf("read credential %s: %w", name, sErr)
+	}
+	s := strings.TrimSpace(string(secretBytes))
+	if s == "" {
+		return "", false, fmt.Errorf("credential %s is empty", name)
+	}
+	return s, true, nil
+}
+
+// Load reads and normalizes a JSON config file, applying systemd LoadCredential overrides when present.
+func Load(path string) (*Config, error) {
+	cfg, err := LoadRaw(path)
+	if err != nil {
+		return nil, err
+	}
 	if credDir := strings.TrimSpace(os.Getenv("CREDENTIALS_DIRECTORY")); credDir != "" {
-		credPath := filepath.Join(credDir, "signing_secret")
-		secretBytes, sErr := os.ReadFile(credPath) // #nosec G304 -- systemd CREDENTIALS_DIRECTORY/signing_secret
-		if sErr != nil {
-			if !errors.Is(sErr, os.ErrNotExist) {
-				return nil, fmt.Errorf("read credential signing_secret: %w", sErr)
-			}
-		} else {
-			s := strings.TrimSpace(string(secretBytes))
-			if s == "" {
-				return nil, fmt.Errorf("credential signing_secret is empty")
-			}
+		if s, ok, err := readOptionalCredential(credDir, "signing_secret"); err != nil {
+			return nil, err
+		} else if ok {
 			cfg.SigningSecret = s
 		}
+		if s, ok, err := readOptionalCredential(credDir, "previous_signing_secret"); err != nil {
+			return nil, err
+		} else if ok {
+			cfg.PreviousSigningSecret = s
+		}
 	}
-	return &cfg, nil
+	return cfg, nil
 }
 
 // ApplyDefaults fills missing zero values safely.
@@ -161,7 +185,16 @@ func (c *Config) ApplyDefaults() {
 	}
 	c.TrustedProxyHeader = strings.ToLower(strings.TrimSpace(c.TrustedProxyHeader))
 	if c.TrustedProxyHeader == "" {
-		c.TrustedProxyHeader = def.TrustedProxyHeader
+		// On loopback-only PublicURL deployments (no reverse proxy), never trust X-Forwarded-For by default.
+		if u, err := url.Parse(c.PublicURL); err == nil {
+			h := strings.ToLower(u.Hostname())
+			if h == "127.0.0.1" || h == "localhost" || h == "::1" {
+				c.TrustedProxyHeader = "none"
+			}
+		}
+		if c.TrustedProxyHeader == "" {
+			c.TrustedProxyHeader = def.TrustedProxyHeader
+		}
 	}
 	if c.MaxConcurrentAgy <= 0 {
 		c.MaxConcurrentAgy = def.MaxConcurrentAgy

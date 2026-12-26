@@ -251,9 +251,9 @@ func (s *Server) handleMCP(w http.ResponseWriter, r *http.Request) {
 		writeRPCErrorHTTP(w, http.StatusTooManyRequests, nil, -32002, "too many authentication failures")
 		return
 	}
-	p, ok := s.guard.Authenticate(r)
+	p, ok, staleValidSig := s.guard.AuthenticateDetailed(r)
 	if !ok {
-		if !s.guard.AllowAuthFailRate(ip, 15, 30) || !s.guard.AllowIPRate(ip, "mcp_unauth_ip", 60, 120) {
+		if !staleValidSig && (!s.guard.AllowAuthFailRate(ip, 15, 30) || !s.guard.AllowIPRate(ip, "mcp_unauth_ip", 60, 120)) {
 			writeRPCErrorHTTP(w, http.StatusTooManyRequests, nil, -32002, "too many authentication failures")
 			return
 		}

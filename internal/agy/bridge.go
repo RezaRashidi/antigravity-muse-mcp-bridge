@@ -65,6 +65,25 @@ type asyncScanCache struct {
 	hasWork bool
 }
 
+type fileStamp struct {
+	path  string
+	mod   time.Time
+	size  int64
+	exist bool
+}
+
+func statFileStamp(path string) fileStamp {
+	p := strings.TrimSpace(path)
+	if p == "" {
+		return fileStamp{}
+	}
+	info, err := os.Stat(p)
+	if err != nil {
+		return fileStamp{path: p}
+	}
+	return fileStamp{path: p, mod: info.ModTime(), size: info.Size(), exist: true}
+}
+
 // Bridge manages Antigravity task dispatch, concurrency cap, watchdog, cancel retries, and direct media calls.
 type Bridge struct {
 	cfgPtr      atomic.Pointer[config.Config]
@@ -76,6 +95,8 @@ type Bridge struct {
 	lsClient    *http.Client // kept for direct tests inspecting redirect policy
 	lsErrPtr    atomic.Pointer[error]
 	dmErrPtr    atomic.Pointer[error]
+	lsCAStamp   fileStamp
+	dmCAStamp   fileStamp
 	imgSem      chan struct{}
 
 	discoverMu     sync.Mutex
@@ -162,6 +183,8 @@ func NewBridge(cfg *config.Config, st *store.Store, art *artifacts.Manager, guar
 		art:            art,
 		guard:          guard,
 		lsClient:       lsClient,
+		lsCAStamp:      statFileStamp(cfg.LanguageServerCAFile),
+		dmCAStamp:      statFileStamp(cfg.DaemonCAFile),
 		imgSem:         make(chan struct{}, 2),
 		idleSeen:       map[string]time.Time{},
 		asyncCache:     map[string]asyncScanCache{},
@@ -180,8 +203,8 @@ func (b *Bridge) cfgNow() *config.Config {
 	return b.cfgPtr.Load()
 }
 
-// UpdateConfig atomically swaps the live runtime configuration snapshot, refreshes TLS CA bundles
-// (even when rotated in place at the same path), closes old idle connections, and invalidates LS cache if home changed.
+// UpdateConfig atomically swaps the live runtime configuration snapshot, rebuilding TLS clients only
+// when a CA file path/mtime/size actually changed (so token reloads do not tear down idle connections).
 func (b *Bridge) UpdateConfig(cfg *config.Config) {
 	if cfg == nil {
 		return
@@ -190,6 +213,18 @@ func (b *Bridge) UpdateConfig(cfg *config.Config) {
 	b.cfgPtr.Store(cfg)
 	if old == nil || old.AntigravityHome != cfg.AntigravityHome {
 		b.invalidateLS()
+	}
+	newLSStamp := statFileStamp(cfg.LanguageServerCAFile)
+	newDMStamp := statFileStamp(cfg.DaemonCAFile)
+	b.mu.Lock()
+	caChanged := newLSStamp != b.lsCAStamp || newDMStamp != b.dmCAStamp
+	if caChanged {
+		b.lsCAStamp = newLSStamp
+		b.dmCAStamp = newDMStamp
+	}
+	b.mu.Unlock()
+	if !caChanged {
+		return
 	}
 	lsClient, lsErr, dmClient, dmErr := buildHTTPClients(cfg)
 	oldLS := b.lsClientPtr.Swap(lsClient)

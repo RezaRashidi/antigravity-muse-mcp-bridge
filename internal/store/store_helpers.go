@@ -16,7 +16,7 @@ SELECT
 	from_role, to_role, kind, status, prompt, params_json,
 	project_key, git_branch, model, artifact_ids_json, agy_conversation_id,
 	requires_human_approval, human_approved, question, claimed_by, lease_expires_at,
-	dispatch_attempts, next_dispatch_at, started_at,
+	dispatch_attempts, next_dispatch_at, run_gen, started_at,
 	summary, result_artifact_ids_json, result_metadata_json, error_msg, created_at, updated_at
 FROM tasks`
 
@@ -34,7 +34,7 @@ func scanTask(sc rowScanner) (*Task, error) {
 		&t.FromRole, &t.ToRole, &t.Kind, &t.Status, &t.Prompt, &paramsStr,
 		&t.ProjectKey, &t.GitBranch, &t.Model, &artStr, &t.AgyConversationID,
 		&reqHuman, &humanApp, &t.Question, &t.ClaimedBy, &t.LeaseExpiresAt,
-		&t.DispatchAttempts, &t.NextDispatchAt, &t.StartedAt,
+		&t.DispatchAttempts, &t.NextDispatchAt, &t.RunGen, &t.StartedAt,
 		&t.Summary, &resArtStr, &resMetaStr, &t.ErrorMsg, &t.CreatedAt, &t.UpdatedAt,
 	); err != nil {
 		return nil, err
@@ -171,6 +171,27 @@ func (s *Store) CanRoleAccessArtifact(a *Artifact, role string) bool {
 	err := s.rdb.QueryRow(`SELECT 1 FROM task_artifacts ta JOIN tasks t ON ta.task_id=t.id WHERE ta.artifact_id=? AND (t.from_role=? OR t.to_role=?) LIMIT 1`,
 		a.ID, role, role).Scan(&ok)
 	return err == nil && ok == 1
+}
+
+// IsArtifactRevokedByCanceledTask reports whether a signed URL should be revoked because the artifact's
+// direct task is canceled, or because all tasks linked to it in task_artifacts are canceled.
+func (s *Store) IsArtifactRevokedByCanceledTask(a *Artifact) bool {
+	if a == nil {
+		return false
+	}
+	if a.TaskID != "" {
+		var status string
+		if err := s.rdb.QueryRow(`SELECT status FROM tasks WHERE id=?`, a.TaskID).Scan(&status); err == nil {
+			return status == StatusCanceled
+		}
+		return false
+	}
+	var total, canceled int
+	if err := s.rdb.QueryRow(`SELECT COUNT(*), COALESCE(SUM(CASE WHEN t.status=? THEN 1 ELSE 0 END), 0) FROM task_artifacts ta JOIN tasks t ON ta.task_id=t.id WHERE ta.artifact_id=?`,
+		StatusCanceled, a.ID).Scan(&total, &canceled); err == nil {
+		return total > 0 && total == canceled
+	}
+	return false
 }
 
 // CanTaskAccessArtifact reports whether an artifact belongs to taskID or is linked to taskID via task_artifacts.

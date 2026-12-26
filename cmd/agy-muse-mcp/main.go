@@ -78,6 +78,11 @@ func cmdServe(args []string) error {
 	if err := config.ValidateSigningSecret(cfg.SigningSecret); err != nil {
 		return err
 	}
+	if strings.TrimSpace(cfg.PreviousSigningSecret) != "" {
+		if err := config.ValidateSigningSecret(cfg.PreviousSigningSecret); err != nil {
+			return fmt.Errorf("previous_signing_secret: %w", err)
+		}
+	}
 	st, err := store.Open(cfg.DBPath)
 	if err != nil {
 		return err
@@ -85,9 +90,12 @@ func cmdServe(args []string) error {
 	defer st.Close()
 
 	guard := auth.NewGuard(cfg)
-	guard.SetTaskActiveChecker(func(taskID string) bool {
+	guard.SetTaskRunGenChecker(func(taskID string) (int, bool) {
 		t, gErr := st.GetTask(taskID)
-		return gErr == nil && t.Status == store.StatusRunning
+		if gErr != nil {
+			return 0, false
+		}
+		return t.RunGen, t.Status == store.StatusRunning
 	})
 	artMgr, err := artifacts.NewManager(cfg, st, guard)
 	if err != nil {
@@ -187,6 +195,12 @@ func watchConfig(ctx context.Context, cfgPath string, guard *auth.Guard, art *ar
 		if err := config.ValidateSigningSecret(newCfg.SigningSecret); err != nil {
 			log.Printf("[agy-muse-mcp] config reload (%s) rejected invalid signing_secret: %v", reason, err)
 			return false
+		}
+		if strings.TrimSpace(newCfg.PreviousSigningSecret) != "" {
+			if err := config.ValidateSigningSecret(newCfg.PreviousSigningSecret); err != nil {
+				log.Printf("[agy-muse-mcp] config reload (%s) rejected invalid previous_signing_secret: %v", reason, err)
+				return false
+			}
 		}
 		guard.ReloadPolicy(newCfg)
 		art.UpdateConfig(newCfg)
@@ -309,7 +323,7 @@ func cmdToken(args []string) error {
 		return nil
 	case "create":
 		return config.WithLock(*cfgPath, func() error {
-			cfg, err := config.Load(*cfgPath)
+			cfg, err := config.LoadRaw(*cfgPath)
 			if err != nil {
 				return err
 			}
@@ -326,7 +340,7 @@ func cmdToken(args []string) error {
 		})
 	case "revoke":
 		return config.WithLock(*cfgPath, func() error {
-			cfg, err := config.Load(*cfgPath)
+			cfg, err := config.LoadRaw(*cfgPath)
 			if err != nil {
 				return err
 			}

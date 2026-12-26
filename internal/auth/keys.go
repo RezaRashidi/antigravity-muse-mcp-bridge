@@ -16,7 +16,6 @@ const (
 )
 
 type keySet struct {
-	kid      string
 	session  []byte
 	artifact []byte
 	taskTok  []byte
@@ -38,17 +37,12 @@ func deriveDomainKey(secret, domain string) []byte {
 	return dk
 }
 
-func buildKeySet(secret, kid string) keySet {
+func buildKeySet(secret string) keySet {
 	s := strings.TrimSpace(secret)
 	if s == "" {
 		return keySet{}
 	}
-	id := strings.TrimSpace(kid)
-	if id == "" {
-		id = "k1"
-	}
 	return keySet{
-		kid:      id,
 		session:  deriveDomainKey(s, DomainSession),
 		artifact: deriveDomainKey(s, DomainArtifact),
 		taskTok:  deriveDomainKey(s, DomainTaskTok),
@@ -68,10 +62,10 @@ func (k keySet) subkey(domain string) []byte {
 	}
 }
 
-func buildSigningState(secret, kid, prevSecret, prevKID string) *signingState {
-	st := &signingState{current: buildKeySet(secret, kid)}
+func buildSigningState(secret, prevSecret string) *signingState {
+	st := &signingState{current: buildKeySet(secret)}
 	if strings.TrimSpace(prevSecret) != "" {
-		p := buildKeySet(prevSecret, prevKID)
+		p := buildKeySet(prevSecret)
 		st.prev = &p
 	}
 	return st

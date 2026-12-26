@@ -163,8 +163,8 @@ func (b *Bridge) watchRunning(ctx context.Context) {
 				}
 				cancel()
 			}
-			_, _ = b.store.DeliverResult(t.ID, config.RoleAdmin, store.StatusFailed, "task timed out in Antigravity", nil, "", nil)
-			if b.guard != nil {
+			delivered, _ := b.store.DeliverResultIfRunning(t.ID, store.StatusFailed, "task timed out in Antigravity")
+			if delivered && b.guard != nil {
 				b.guard.InvalidateTaskCache(t.ID)
 			}
 			b.mu.Lock()
@@ -231,14 +231,16 @@ func (b *Bridge) watchRunning(ctx context.Context) {
 		if fallback == "" {
 			fallback = "Antigravity conversation finished without explicit deliver_result."
 		}
-		_, _ = b.store.DeliverResult(t.ID, config.RoleAdmin, store.StatusDone, fallback, nil, "", nil)
-		if b.guard != nil {
-			b.guard.InvalidateTaskCache(t.ID)
-		}
-		if cfg.AutoArchiveDone {
-			aCtx, aCancel := context.WithTimeout(ctx, 5*time.Second)
-			_ = b.ArchiveConversation(aCtx, t.AgyConversationID)
-			aCancel()
+		delivered, _ := b.store.DeliverResultIfRunning(t.ID, store.StatusDone, fallback)
+		if delivered {
+			if b.guard != nil {
+				b.guard.InvalidateTaskCache(t.ID)
+			}
+			if cfg.AutoArchiveDone {
+				aCtx, aCancel := context.WithTimeout(ctx, 5*time.Second)
+				_ = b.ArchiveConversation(aCtx, t.AgyConversationID)
+				aCancel()
+			}
 		}
 		b.mu.Lock()
 		delete(b.idleSeen, t.ID)

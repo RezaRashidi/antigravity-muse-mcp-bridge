@@ -772,15 +772,15 @@ func TestRound2SecurityAndReliabilityFixes(t *testing.T) {
 		t.Fatalf("expected 201 on 64-chunk complete, got %d", respComp.StatusCode)
 	}
 
-	// 8. PRAGMA user_version is set to 3 so schema migrations do not re-run on every startup.
+	// 8. PRAGMA user_version is set to 4 so schema migrations do not re-run on every startup.
 	rawDB, err := sql.Open("sqlite3", h.cfg.DBPath)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer rawDB.Close()
 	var ver int
-	if err := rawDB.QueryRow(`PRAGMA user_version`).Scan(&ver); err != nil || ver != 3 {
-		t.Fatalf("expected PRAGMA user_version=3, got %d err=%v", ver, err)
+	if err := rawDB.QueryRow(`PRAGMA user_version`).Scan(&ver); err != nil || ver != 4 {
+		t.Fatalf("expected PRAGMA user_version=4, got %d err=%v", ver, err)
 	}
 
 	// 9. Phase 1-3: CrossOriginProtection (Sec-Fetch-Site), LoadCredential=, and ephemeral task-scoped tokens.
