@@ -219,10 +219,18 @@ func TestNotificationOutboxInvariants(t *testing.T) {
 	if err != nil || n1 == nil || n1.Event != StatusNeedsInput {
 		t.Fatalf("expected needs_input notification, got %+v err=%v", n1, err)
 	}
-	// Muse reading result MUST NOT mark result_fetched_at for antigravity sender.
+	// Muse or Admin reading result MUST NOT mark result_fetched_at for antigravity sender.
 	st.MarkResultFetched(tk.ID, config.RoleMuse)
+	st.MarkResultFetched(tk.ID, config.RoleAdmin)
 	if got, _ := st.GetTask(tk.ID); got.ResultFetchedAt != "" {
-		t.Fatalf("muse MarkResultFetched must not suppress antigravity notification, got %q", got.ResultFetchedAt)
+		t.Fatalf("muse/admin MarkResultFetched must not suppress antigravity notification, got %q", got.ResultFetchedAt)
+	}
+	// ListRecentMessages returns newest N messages in chronological order (not oldest N).
+	_, _ = st.AddMessage(tk.ID, config.RoleMuse, "msg-2", nil)
+	_, _ = st.AddMessage(tk.ID, config.RoleMuse, "msg-3", nil)
+	recent, err := st.ListRecentMessages(tk.ID, 2)
+	if err != nil || len(recent) != 2 || recent[0].Body != "msg-2" || recent[1].Body != "msg-3" {
+		t.Fatalf("ListRecentMessages expected [msg-2, msg-3], got %+v err=%v", recent, err)
 	}
 	st.MarkResultFetched(tk.ID, config.RoleAntigravity)
 	if got, _ := st.GetTask(tk.ID); got.ResultFetchedAt == "" {

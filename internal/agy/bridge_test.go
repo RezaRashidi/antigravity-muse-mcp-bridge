@@ -646,4 +646,21 @@ func TestNotificationDispatcherSecurityAndAutoSkip(t *testing.T) {
 	if createCount.Load() != before {
 		t.Fatal("auto-mode notification must be skipped while caller has an active waiter")
 	}
+
+	// 4. Stale needs_input notification MUST be skipped once task is already resumed/completed.
+	nStaleNeeds := &store.TaskNotification{ID: 99998, TaskID: tk.ID, RunGen: 1, Event: store.StatusNeedsInput, Attempts: 1}
+	bridge.dispatchNotification(context.Background(), nStaleNeeds)
+	if createCount.Load() != before {
+		t.Fatal("stale needs_input notification for already-done task must be skipped")
+	}
+
+	// 5. shortTitle redacts Bearer secrets and untrusted filenames stay inside <EXTERNAL_RESULT>.
+	if stTitle := shortTitle("Use Bearer agy_secret_token_1234567890abcd please"); strings.Contains(stTitle, "agy_secret_token") {
+		t.Fatalf("shortTitle leaked secret token: %q", stTitle)
+	}
+	extIdx := strings.Index(promptText, "<EXTERNAL_RESULT")
+	fnIdx := strings.Index(promptText, "clip.mp4")
+	if extIdx < 0 || fnIdx < 0 || fnIdx < extIdx {
+		t.Fatalf("untrusted artifact filename must appear inside <EXTERNAL_RESULT>: %s", promptText)
+	}
 }

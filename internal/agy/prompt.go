@@ -6,6 +6,7 @@ import (
 	"strings"
 	"time"
 
+	"agy-muse-mcp/internal/auth"
 	"agy-muse-mcp/internal/config"
 	"agy-muse-mcp/internal/store"
 )
@@ -162,7 +163,7 @@ func isModelAllowed(model string, allowed []string) bool {
 }
 
 func shortTitle(prompt string) string {
-	s := sanitizeUntrustedText(strings.Join(strings.Fields(strings.TrimSpace(prompt)), " "))
+	s := auth.Redact(sanitizeUntrustedText(strings.Join(strings.Fields(strings.TrimSpace(prompt)), " ")))
 	if s == "" {
 		return "Task"
 	}

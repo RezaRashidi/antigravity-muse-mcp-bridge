@@ -108,8 +108,12 @@ func (s *Store) RequestInput(taskID, actorRole, question string, requiresHuman b
 	var runGen int
 	var notifyMode, fromRole, toRole string
 	notifAdded := false
-	if tx.QueryRow(`SELECT run_gen, notify_mode, from_role, to_role FROM tasks WHERE id=?`, taskID).Scan(&runGen, &notifyMode, &fromRole, &toRole) == nil {
-		notifAdded, _ = enqueueNotificationTx(tx, taskID, runGen, notifyMode, fromRole, toRole, StatusNeedsInput, now)
+	if err := tx.QueryRow(`SELECT run_gen, notify_mode, from_role, to_role FROM tasks WHERE id=?`, taskID).Scan(&runGen, &notifyMode, &fromRole, &toRole); err != nil {
+		return nil, err
+	}
+	notifAdded, err = enqueueNotificationTx(tx, taskID, runGen, notifyMode, fromRole, toRole, StatusNeedsInput, now)
+	if err != nil {
+		return nil, err
 	}
 	if err := tx.Commit(); err != nil {
 		return nil, err
@@ -171,7 +175,10 @@ func (s *Store) ApproveHumanTaskWithPrevConv(taskID string, approved bool, note 
 	}
 	notifAdded := false
 	if !approved {
-		notifAdded, _ = enqueueNotificationTx(tx, t.ID, t.RunGen, t.NotifyMode, t.FromRole, t.ToRole, StatusCanceled, now)
+		notifAdded, err = enqueueNotificationTx(tx, t.ID, t.RunGen, t.NotifyMode, t.FromRole, t.ToRole, StatusCanceled, now)
+		if err != nil {
+			return nil, "", err
+		}
 	}
 	if err := tx.Commit(); err != nil {
 		return nil, "", err
@@ -304,7 +311,10 @@ func (s *Store) DeliverResultFenced(taskID, actorRole string, expectedRunGen int
 	if err := insertTaskArtifacts(tx, taskID, arts); err != nil {
 		return nil, false, err
 	}
-	notifAdded, _ := enqueueNotificationTx(tx, t.ID, t.RunGen, t.NotifyMode, t.FromRole, t.ToRole, status, now)
+	notifAdded, err := enqueueNotificationTx(tx, t.ID, t.RunGen, t.NotifyMode, t.FromRole, t.ToRole, status, now)
+	if err != nil {
+		return nil, false, err
+	}
 	if err := tx.Commit(); err != nil {
 		return nil, false, err
 	}
@@ -354,7 +364,10 @@ func (s *Store) CancelTaskByActor(taskID, actorRole, reason string) (*Task, bool
 	aff, _ := res.RowsAffected()
 	notifAdded := false
 	if aff > 0 && actorRole != t.FromRole {
-		notifAdded, _ = enqueueNotificationTx(tx, t.ID, t.RunGen, t.NotifyMode, t.FromRole, t.ToRole, StatusCanceled, now)
+		notifAdded, err = enqueueNotificationTx(tx, t.ID, t.RunGen, t.NotifyMode, t.FromRole, t.ToRole, StatusCanceled, now)
+		if err != nil {
+			return nil, false, err
+		}
 	}
 	if err := tx.Commit(); err != nil {
 		return nil, false, err

@@ -274,6 +274,33 @@ func (s *Store) ListMessagesPaged(taskID string, limit int, afterID int64) ([]Ta
 	return out, hasMore, nil
 }
 
+// ListRecentMessages returns the newest limit messages for a task in chronological order.
+func (s *Store) ListRecentMessages(taskID string, limit int) ([]TaskMessage, error) {
+	if limit <= 0 {
+		limit = 10
+	} else if limit > 200 {
+		limit = 200
+	}
+	rows, err := s.rdb.Query(`SELECT id, task_id, from_role, body, artifact_ids_json, created_at FROM (
+		SELECT id, task_id, from_role, body, artifact_ids_json, created_at FROM task_messages WHERE task_id=? ORDER BY id DESC LIMIT ?
+	) ORDER BY id ASC`, taskID, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []TaskMessage
+	for rows.Next() {
+		var m TaskMessage
+		var artJSON string
+		if err := rows.Scan(&m.ID, &m.TaskID, &m.FromRole, &m.Body, &artJSON, &m.CreatedAt); err != nil {
+			return nil, err
+		}
+		_ = json.Unmarshal([]byte(artJSON), &m.ArtifactIDs)
+		out = append(out, m)
+	}
+	return out, rows.Err()
+}
+
 // LogAudit enqueues an audit event asynchronously so hot read/download paths never block on SQLite writes.
 func (s *Store) LogAudit(actorRole, actorID, remoteIP, action, taskID, status, detail string) {
 	ev := auditEvent{

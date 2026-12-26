@@ -3,8 +3,11 @@ package agy
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
+	"net/http"
+	"sort"
 	"strings"
 	"time"
 
@@ -97,6 +100,11 @@ func (b *Bridge) dispatchNotification(ctx context.Context, n *store.TaskNotifica
 		_ = b.store.MarkNotificationSkipped(n.ID, "task_not_found")
 		return
 	}
+	// Never fire a stale notification (e.g. needs_input after task was already resumed, canceled, or completed).
+	if t.Status != n.Event || (n.Event == store.StatusNeedsInput && t.RunGen != n.RunGen) {
+		_ = b.store.MarkNotificationSkipped(n.ID, "event_superseded")
+		return
+	}
 	if t.NotifyMode == store.NotifyModeAuto {
 		if t.ResultFetchedAt != "" || b.store.HasWaiter("task:"+t.ID) {
 			_ = b.store.MarkNotificationSkipped(n.ID, "caller_waiting_or_fetched")
@@ -106,7 +114,8 @@ func (b *Bridge) dispatchNotification(ctx context.Context, n *store.TaskNotifica
 	cfg := b.cfgNow()
 	model, err := resolveNotifyModel(cfg)
 	if err != nil {
-		_ = b.store.MarkNotificationRetryOrFail(n.ID, n.Attempts, notifyBackoff(n.Attempts), auth.Redact(err.Error()))
+		_ = b.store.MarkNotificationRetryOrFail(n.ID, store.MaxNotifyAttempts, notifyBackoff(store.MaxNotifyAttempts), auth.Redact(err.Error()))
+		b.store.LogAudit(config.RoleAntigravity, "notify-bridge", "127.0.0.1", "task_notify", t.ID, "failed", auth.Redact(err.Error()))
 		return
 	}
 	ep, err := b.DiscoverLS(ctx)
@@ -116,7 +125,8 @@ func (b *Bridge) dispatchNotification(ctx context.Context, n *store.TaskNotifica
 	}
 	target, okTarget := b.resolveNotifyTarget(ctx, ep, cfg, t)
 	if !okTarget {
-		_ = b.store.MarkNotificationRetryOrFail(n.ID, 5, notifyBackoff(5), "no allowlisted project for notification")
+		_ = b.store.MarkNotificationRetryOrFail(n.ID, store.MaxNotifyAttempts, notifyBackoff(store.MaxNotifyAttempts), "no allowlisted project for notification")
+		b.store.LogAudit(config.RoleAntigravity, "notify-bridge", "127.0.0.1", "task_notify", t.ID, "failed", "no allowlisted project")
 		return
 	}
 	payload := map[string]any{
@@ -134,6 +144,16 @@ func (b *Bridge) dispatchNotification(ctx context.Context, n *store.TaskNotifica
 	callCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	out, err := b.callLS(callCtx, ep, "/product.v1.ConversationService/CreateConversation", payload)
 	cancel()
+	var lsErr *lsStatusError
+	if err != nil && errors.As(err, &lsErr) &&
+		lsErr.status != http.StatusUnauthorized && lsErr.status != http.StatusForbidden &&
+		model != defaultAgyModel && isModelAllowed(defaultAgyModel, cfg.AllowedModels) {
+		log.Printf("[agy-bridge] notify CreateConversation model=%s failed (%s); retrying with %s", model, auth.Redact(err.Error()), defaultAgyModel)
+		payload["model"] = defaultAgyModel
+		fCtx, fCancel := context.WithTimeout(ctx, 15*time.Second)
+		out, err = b.callLS(fCtx, ep, "/product.v1.ConversationService/CreateConversation", payload)
+		fCancel()
+	}
 	if err != nil {
 		log.Printf("[agy-bridge] notify %s (%s) failed: %s", t.ID, n.Event, auth.Redact(err.Error()))
 		_ = b.store.MarkNotificationRetryOrFail(n.ID, n.Attempts, notifyBackoff(n.Attempts), auth.Redact(err.Error()))
@@ -150,7 +170,13 @@ func (b *Bridge) dispatchNotification(ctx context.Context, n *store.TaskNotifica
 		return
 	}
 	b.recordNotifyDispatch()
-	_ = b.store.MarkNotificationSent(n.ID, resp.Conversation.ID)
+	if mErr := b.store.MarkNotificationSent(n.ID, resp.Conversation.ID); mErr != nil {
+		// Retry once on transient busy error so a delivered conversation is never duplicated after lease expiry.
+		time.Sleep(100 * time.Millisecond)
+		if mErr2 := b.store.MarkNotificationSent(n.ID, resp.Conversation.ID); mErr2 != nil {
+			log.Printf("[agy-bridge] failed to mark notification %d sent (conv=%s): %v", n.ID, resp.Conversation.ID, mErr2)
+		}
+	}
 	b.store.LogAudit(config.RoleAntigravity, "notify-bridge", "127.0.0.1", "task_notify", t.ID, "sent", n.Event+" conv="+resp.Conversation.ID)
 }
 
@@ -207,13 +233,31 @@ func (b *Bridge) resolveNotifyTarget(ctx context.Context, ep LSEndpoint, cfg *co
 					if len(cfg.AllowedProjects) == 0 && cfg.AllowUnscopedWorkspace {
 						return config.ProjectTarget{ProjectID: pid, EnvironmentID: eid}, true
 					}
-					for _, allowed := range cfg.AllowedProjects {
-						if allowed.ProjectID == pid {
-							if allowed.EnvironmentID != "" {
-								eid = allowed.EnvironmentID
-							}
+					keys := make([]string, 0, len(cfg.AllowedProjects))
+					for k := range cfg.AllowedProjects {
+						keys = append(keys, k)
+					}
+					sort.Strings(keys)
+					var fallbackMatch *config.ProjectTarget
+					for _, k := range keys {
+						allowed := cfg.AllowedProjects[k]
+						if allowed.ProjectID != pid {
+							continue
+						}
+						if allowed.EnvironmentID == eid {
 							return config.ProjectTarget{ProjectID: pid, EnvironmentID: eid}, true
 						}
+						if fallbackMatch == nil || allowed.EnvironmentID == "" {
+							chosenEID := eid
+							if allowed.EnvironmentID != "" {
+								chosenEID = allowed.EnvironmentID
+							}
+							m := config.ProjectTarget{ProjectID: pid, EnvironmentID: chosenEID}
+							fallbackMatch = &m
+						}
+					}
+					if fallbackMatch != nil {
+						return *fallbackMatch, true
 					}
 				}
 			}
@@ -254,6 +298,7 @@ func (b *Bridge) buildNotificationPrompt(t *store.Task, event string) string {
 	if IsSafeConvID(t.OriginConversationID) {
 		sb.WriteString("Origin Conversation ID: " + t.OriginConversationID + "\n")
 	}
+	var artNames []string
 	if len(t.ResultArtifactIDs) > 0 && b.art != nil {
 		ids := t.ResultArtifactIDs
 		if len(ids) > notifyMaxArtifacts {
@@ -262,12 +307,15 @@ func (b *Bridge) buildNotificationPrompt(t *store.Task, event string) string {
 		if views := b.art.ResolveViews(ids, config.RoleAntigravity); len(views) > 0 {
 			sb.WriteString("\nDELIVERED ARTIFACTS (saved locally on disk; no tokens/URLs needed):\n")
 			for _, v := range views {
-				sb.WriteString(fmt.Sprintf("- %q (%s, %d bytes, id=%s): local_path=%s\n",
-					sanitizeUntrustedText(v.Filename), v.MimeType, v.SizeBytes, v.ID, v.LocalPath))
+				sb.WriteString(fmt.Sprintf("- id=%s (%s, %d bytes): local_path=%s\n", v.ID, v.MimeType, v.SizeBytes, v.LocalPath))
+				artNames = append(artNames, fmt.Sprintf("%s: %q", v.ID, sanitizeUntrustedText(auth.Redact(v.Filename))))
 			}
 		}
 	}
 	sb.WriteString(fmt.Sprintf("\n<EXTERNAL_RESULT source=\"muse\" task_id=\"%s\" kind=\"%s\" status=\"%s\" trust=\"untrusted\">\n", t.ID, t.Kind, event))
+	if len(artNames) > 0 {
+		sb.WriteString("ARTIFACT FILENAMES:\n" + strings.Join(artNames, "\n") + "\n")
+	}
 	if t.Summary != "" {
 		sb.WriteString("SUMMARY:\n" + sanitizeUntrustedText(auth.Redact(truncateUTF8(t.Summary, notifyMaxSummaryRunes))) + "\n")
 	}
@@ -277,7 +325,7 @@ func (b *Bridge) buildNotificationPrompt(t *store.Task, event string) string {
 	if event == store.StatusNeedsInput && t.Question != "" {
 		sb.WriteString("QUESTION FROM MUSE:\n" + sanitizeUntrustedText(auth.Redact(truncateUTF8(t.Question, 2000))) + "\n")
 	}
-	if msgs, _, err := b.store.ListMessagesPaged(t.ID, 10, 0); err == nil && len(msgs) > 0 {
+	if msgs, err := b.store.ListRecentMessages(t.ID, 10); err == nil && len(msgs) > 0 {
 		sb.WriteString("\nRECENT MESSAGES:\n")
 		for _, m := range msgs {
 			sb.WriteString(fmt.Sprintf("[%s @ %s]: %s\n", m.FromRole, m.CreatedAt, sanitizeUntrustedText(auth.Redact(truncateUTF8(m.Body, 500)))))

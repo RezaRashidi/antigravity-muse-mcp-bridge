@@ -3,6 +3,7 @@ package store
 import (
 	"database/sql"
 	"errors"
+	"log"
 	"time"
 
 	"agy-muse-mcp/internal/config"
@@ -12,7 +13,7 @@ const (
 	NotifyKeyAntigravity    = "notify:antigravity"
 	maxPendingNotifications = 100
 	autoNotifyGraceDelay    = 5 * time.Second
-	maxNotifyAttempts       = 5
+	MaxNotifyAttempts       = 5
 )
 
 // enqueueNotificationTx atomically inserts a completion/input notification into the durable outbox inside tx.
@@ -29,6 +30,7 @@ func enqueueNotificationTx(tx *sql.Tx, taskID string, runGen int, notifyMode, fr
 		return false, err
 	}
 	if pending >= maxPendingNotifications {
+		log.Printf("[store] notification outbox full (%d pending); dropping %s event for %s", pending, event, taskID)
 		return false, nil
 	}
 	nextAt := int64(0)
@@ -46,14 +48,14 @@ func enqueueNotificationTx(tx *sql.Tx, taskID string, runGen int, notifyMode, fr
 	return aff > 0, nil
 }
 
-// MarkResultFetched records that the task sender (from_role or admin) has read a ready result,
-// allowing auto-mode completion notifications to skip redundant popups.
+// MarkResultFetched records that the task sender (from_role) has read a ready result,
+// allowing auto-mode completion notifications to skip redundant popups without admin inspections suppressing them.
 func (s *Store) MarkResultFetched(taskID, actorRole string) {
 	if taskID == "" || actorRole == "" {
 		return
 	}
-	_, _ = s.wdb.Exec(`UPDATE tasks SET result_fetched_at=? WHERE id=? AND (from_role=? OR ?='admin') AND status IN (?, ?, ?, ?) AND result_fetched_at=''`,
-		nowRFC3339(), taskID, actorRole, actorRole, StatusDone, StatusFailed, StatusCanceled, StatusNeedsInput)
+	_, _ = s.wdb.Exec(`UPDATE tasks SET result_fetched_at=? WHERE id=? AND from_role=? AND status IN (?, ?, ?, ?) AND result_fetched_at=''`,
+		nowRFC3339(), taskID, actorRole, StatusDone, StatusFailed, StatusCanceled, StatusNeedsInput)
 }
 
 // ClaimNextNotification reclaims expired sending leases and atomically leases one due pending notification.
@@ -81,7 +83,7 @@ func (s *Store) ClaimNextNotification(targetRole string, leaseSec int) (*TaskNot
 	now := nowRFC3339()
 	// Fail exhausted crashed sends; requeue remaining expired sending leases with short backoff.
 	if _, err := tx.Exec(`UPDATE task_notifications SET status=?, lease_expires_at=0, last_error='notification lease expired', updated_at=? WHERE target_role=? AND status=? AND lease_expires_at > 0 AND lease_expires_at <= ? AND attempts >= ?`,
-		NotifyStatusFailed, now, targetRole, NotifyStatusSending, nowUnix, maxNotifyAttempts); err != nil {
+		NotifyStatusFailed, now, targetRole, NotifyStatusSending, nowUnix, MaxNotifyAttempts); err != nil {
 		return nil, err
 	}
 	if _, err := tx.Exec(`UPDATE task_notifications SET status=?, lease_expires_at=0, next_attempt_at=?, updated_at=? WHERE target_role=? AND status=? AND lease_expires_at > 0 AND lease_expires_at <= ?`,
@@ -139,7 +141,7 @@ func (s *Store) MarkNotificationSkipped(id int64, reason string) error {
 // MarkNotificationRetryOrFail schedules exponential backoff retry or marks failed after maxAttempts.
 func (s *Store) MarkNotificationRetryOrFail(id int64, attempts int, backoff time.Duration, errMsg string) error {
 	now := nowRFC3339()
-	if attempts >= maxNotifyAttempts {
+	if attempts >= MaxNotifyAttempts {
 		_, err := s.wdb.Exec(`UPDATE task_notifications SET status=?, lease_expires_at=0, last_error=?, updated_at=? WHERE id=? AND status=?`,
 			NotifyStatusFailed, errMsg, now, id, NotifyStatusSending)
 		return err
@@ -214,7 +216,11 @@ func expireOverdueTasksTx(tx *sql.Tx, toRole, now string) ([]string, bool, error
 	notifAdded := false
 	for _, r := range list {
 		ids = append(ids, r.id)
-		if added, nErr := enqueueNotificationTx(tx, r.id, r.runGen, r.notifyMode, r.fromRole, r.toRole, StatusFailed, now); nErr == nil && added {
+		added, nErr := enqueueNotificationTx(tx, r.id, r.runGen, r.notifyMode, r.fromRole, r.toRole, StatusFailed, now)
+		if nErr != nil {
+			return nil, false, nErr
+		}
+		if added {
 			notifAdded = true
 		}
 	}

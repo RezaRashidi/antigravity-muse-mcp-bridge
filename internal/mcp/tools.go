@@ -111,9 +111,17 @@ func (s *Server) toolCreateTask(ctx context.Context, req *sdkmcp.CallToolRequest
 		} else {
 			notifyMode = store.NotifyModeNever
 		}
-		if (notifyMode == store.NotifyModeAuto || notifyMode == store.NotifyModeAlways) && in.ProjectKey != "" && len(cfg.AllowedProjects) > 0 {
-			if _, ok := cfg.AllowedProjects[in.ProjectKey]; !ok {
-				return toolErr(fmt.Sprintf("project_key %q is not allowlisted", in.ProjectKey))
+		if notifyMode == store.NotifyModeAlways && len(cfg.AllowedProjects) == 0 && !cfg.AllowUnscopedWorkspace {
+			return toolErr("notify_on_complete=true requires allowed_projects or allow_unscoped_workspace on bridge")
+		}
+		if (notifyMode == store.NotifyModeAuto || notifyMode == store.NotifyModeAlways) && in.ProjectKey != "" {
+			if len(cfg.AllowedProjects) == 0 && !cfg.AllowUnscopedWorkspace {
+				return toolErr("no allowed_projects configured on bridge")
+			}
+			if len(cfg.AllowedProjects) > 0 {
+				if _, ok := cfg.AllowedProjects[in.ProjectKey]; !ok {
+					return toolErr(fmt.Sprintf("project_key %q is not allowlisted", in.ProjectKey))
+				}
 			}
 		}
 	} else {
@@ -180,14 +188,18 @@ func (s *Server) toolCreateTask(ctx context.Context, req *sdkmcp.CallToolRequest
 		return toolErr(err.Error())
 	}
 	s.store.LogAudit(p.Role, p.TokenID, ip, "create_task", t.ID, "ok", fmt.Sprintf("to=%s kind=%s dedup=%v", toRole, in.Kind, dedup))
-	return toolOK(map[string]any{
+	resp := map[string]any{
 		"task_id":      t.ID,
 		"status":       t.Status,
 		"to":           t.ToRole,
 		"hop_count":    t.HopCount,
 		"deduplicated": dedup,
 		"created_at":   t.CreatedAt,
-	})
+	}
+	if t.NotifyMode != "" {
+		resp["notify_mode"] = t.NotifyMode
+	}
+	return toolOK(resp)
 }
 
 func (s *Server) toolPostMessage(ctx context.Context, req *sdkmcp.CallToolRequest) (*sdkmcp.CallToolResult, error) {
