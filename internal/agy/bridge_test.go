@@ -115,7 +115,7 @@ func TestWatchRunningDoesNotPrematurelyArchiveDuringSubagentIdle(t *testing.T) {
 		t.Fatalf("ArchiveConversation must NOT be called prematurely, got %d", archivedCalls.Load())
 	}
 
-	// 3. Plain conversation (no subagent) closes after 30s idle grace.
+	// 3. Plain media_task conversation without deliver_result/artifact fails (not false done) after 30s idle grace.
 	_ = os.WriteFile(filepath.Join(logsDir, "transcript.jsonl"), []byte(`{"type":"PLANNER_RESPONSE","response":"done text"}`), 0o600)
 	_ = os.Chtimes(filepath.Join(logsDir, "transcript.jsonl"), oldTime, oldTime)
 	_ = os.Chtimes(filepath.Join(cfg.AntigravityHome, "brain", "conv-sub-1", ".system_generated"), oldTime, oldTime)
@@ -124,8 +124,8 @@ func TestWatchRunningDoesNotPrematurelyArchiveDuringSubagentIdle(t *testing.T) {
 	bridge.idleSeen[tk.ID] = time.Now().Add(-35 * time.Second)
 	bridge.mu.Unlock()
 	bridge.watchRunning(context.Background())
-	if got, _ := st.GetTask(tk.ID); got.Status != store.StatusDone {
-		t.Fatalf("expected plain idle conversation to finish after 30s grace, got %s", got.Status)
+	if got, _ := st.GetTask(tk.ID); got.Status != store.StatusFailed {
+		t.Fatalf("expected idle media_task without deliver_result to fail after 30s grace, got %s", got.Status)
 	}
 }
 

@@ -308,9 +308,12 @@ func TestTaskLifecycleLongPollConcurrencyAndHumanGate(t *testing.T) {
 		t.Fatalf("AI peer must NOT bypass requires_human_approval")
 	}
 
-	// Human CLI approval unlocks the task back to queued
+	// Human CLI approval unlocks the task back to queued; Muse re-claims before delivering.
 	if _, err := h.store.ApproveHumanTask(taskID, true, "ok from human"); err != nil {
 		t.Fatalf("human approve failed: %v", err)
+	}
+	if _, err := h.store.ClaimNextQueuedTask(config.RoleMuse, "muse-worker", 180); err != nil {
+		t.Fatalf("muse re-claim failed: %v", err)
 	}
 
 	// Muse delivers result; Antigravity tries to deliver a Muse task -> must fail
@@ -614,6 +617,7 @@ func TestWaitTaskResultInstantWakeup(t *testing.T) {
 	}()
 
 	time.Sleep(100 * time.Millisecond)
+	_, _ = h.store.ClaimNextQueuedTask(config.RoleMuse, "muse-worker", 180)
 	_, dl := h.callMCP(t, h.museToken, "", "", map[string]any{
 		"jsonrpc": "2.0", "id": 42, "method": "tools/call",
 		"params": map[string]any{

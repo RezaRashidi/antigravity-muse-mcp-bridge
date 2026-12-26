@@ -119,6 +119,7 @@ func TestHumanApprovalCannotBeBypassedByDeliverResult(t *testing.T) {
 
 	// Failed terminal task must remain immutable (cannot be overwritten to done).
 	tk2, _, _ := h.store.CreateTask(store.CreateTaskInput{FromRole: config.RoleAntigravity, ToRole: config.RoleMuse, Kind: "research", Prompt: "fail me"})
+	_, _ = h.store.ClaimNextQueuedTask(config.RoleMuse, "muse-worker", 180)
 	_, _ = h.store.DeliverResult(tk2.ID, config.RoleMuse, store.StatusFailed, "boom", nil, "", nil)
 	got, err := h.store.DeliverResult(tk2.ID, config.RoleMuse, store.StatusDone, "actually ok", nil, "", nil)
 	if err != nil {
