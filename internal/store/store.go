@@ -69,11 +69,18 @@ func Open(dbPath string) (*Store, error) {
 		absPath = dbPath
 	}
 	slashPath := filepath.ToSlash(absPath)
-	if !strings.HasPrefix(slashPath, "/") {
-		// Windows drive paths (C:/...) need a leading slash for RFC 8089 file:/// URIs.
-		slashPath = "/" + slashPath
+	var baseURI string
+	if strings.HasPrefix(slashPath, "/") {
+		baseURI = (&url.URL{Scheme: "file", Path: slashPath}).String()
+	} else {
+		// ncruces/go-sqlite3's POSIX-compiled WASM engine passes the URI path verbatim to os.OpenFile;
+		// Windows drive paths must use file:C:/... (opaque) rather than file:///C:/... (/C:/...).
+		parts := strings.Split(slashPath, "/")
+		for i := 1; i < len(parts); i++ {
+			parts[i] = url.PathEscape(parts[i])
+		}
+		baseURI = "file:" + strings.Join(parts, "/")
 	}
-	baseURI := (&url.URL{Scheme: "file", Path: slashPath}).String()
 
 	wDSN := baseURI + "?_txlock=immediate&_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)&_pragma=journal_size_limit(67108864)&_pragma=foreign_keys(ON)&_pragma=synchronous(NORMAL)&_pragma=temp_store(MEMORY)&_pragma=cache_size(-8000)"
 	wdb, err := sql.Open("sqlite3", wDSN)
