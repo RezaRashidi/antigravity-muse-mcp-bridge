@@ -10,6 +10,9 @@ func availableDiskBytes(dir string) (uint64, error) {
 	if err := syscall.Statfs(dir, &st); err != nil {
 		return 0, err
 	}
+	if st.Bsize <= 0 {
+		return 0, nil
+	}
 	// Bavail excludes root-reserved blocks so non-root services also stay safe.
-	return st.Bavail * uint64(st.Bsize), nil
+	return st.Bavail * uint64(st.Bsize), nil // #nosec G115 -- guarded by st.Bsize > 0 above
 }
