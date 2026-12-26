@@ -144,7 +144,8 @@ func (m *Manager) checkFreeDisk(addBytes int64) error {
 }
 
 func fsyncFile(path string) error {
-	f, err := os.Open(path) // #nosec G304 -- internal managed artifact path
+	// Open O_RDWR because Windows FlushFileBuffers (File.Sync) requires write access.
+	f, err := os.OpenFile(path, os.O_RDWR, 0) // #nosec G304 -- internal managed artifact path
 	if err != nil {
 		return err
 	}
@@ -154,6 +155,9 @@ func fsyncFile(path string) error {
 }
 
 func syncDir(dir string) error {
+	if runtime.GOOS == "windows" {
+		return nil
+	}
 	d, err := os.Open(dir) // #nosec G304 -- internal managed artifact directory
 	if err != nil {
 		return err
