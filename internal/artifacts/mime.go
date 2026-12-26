@@ -86,13 +86,18 @@ func normalizeAllowedMIME(raw string, sniff []byte) (string, string, bool) {
 	return base, ext, true
 }
 
+func isTextMIME(mimeType string) bool {
+	base := strings.ToLower(strings.TrimSpace(strings.Split(mimeType, ";")[0]))
+	return base == "text/plain" || base == "text/markdown" || base == "text/csv" || base == "application/json"
+}
+
 // earlyChunk0Allowed rejects obviously malicious or mismatched chunk-0 uploads even when < 64 KiB.
 func earlyChunk0Allowed(mimeType string, sniff []byte) bool {
 	if len(sniff) == 0 {
 		return true
 	}
 	base := strings.ToLower(strings.TrimSpace(strings.Split(mimeType, ";")[0]))
-	if base == "text/plain" || base == "text/markdown" || base == "text/csv" || base == "application/json" {
+	if isTextMIME(base) {
 		if bytes.IndexByte(sniff, 0) >= 0 || reDangerousMarkup.Match(sniff) || reDangerousScript.Match(sniff) {
 			return false
 		}

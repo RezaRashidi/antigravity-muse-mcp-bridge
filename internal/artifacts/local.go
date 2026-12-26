@@ -133,6 +133,7 @@ func (m *Manager) saveConfinedFile(ownerRole, taskID, localPath, filename, mimeT
 		if qErr != nil {
 			return nil, fmt.Errorf("storage quota check failed")
 		}
+		used += max(int64(0), m.inFlightBytes.Load()-st.Size())
 		if used+st.Size() > cfg.MaxArtifactDiskBytes {
 			return nil, fmt.Errorf("%w (%d/%d bytes)", store.ErrQuotaExceeded, used, cfg.MaxArtifactDiskBytes)
 		}

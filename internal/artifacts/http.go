@@ -104,6 +104,7 @@ func (m *Manager) handleArtifactsRoot(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "storage quota check failed"})
 			return
 		}
+		used += max(int64(0), m.inFlightBytes.Load()-expectedBytes)
 		remainingQuota = cfg.MaxArtifactDiskBytes - used
 		if remainingQuota <= 0 {
 			writeJSON(w, http.StatusInsufficientStorage, map[string]any{"error": fmt.Sprintf("%s (%d/%d bytes)", store.ErrQuotaExceeded, used, cfg.MaxArtifactDiskBytes)})
@@ -299,7 +300,7 @@ func (l *limitedCollector) Write(p []byte) (int, error) {
 }
 
 func (m *Manager) handleArtifactDownload(w http.ResponseWriter, r *http.Request) {
-	if !m.guard.CheckHost(r) || !m.guard.CheckOrigin(r) {
+	if !m.guard.CheckOrigin(r) {
 		writeJSON(w, http.StatusForbidden, map[string]any{"error": "forbidden origin"})
 		return
 	}
@@ -320,6 +321,12 @@ func (m *Manager) handleArtifactDownload(w http.ResponseWriter, r *http.Request)
 	sigOK := m.verifySig(id, r.URL.Query().Get("exp"), r.URL.Query().Get("sig"))
 	var principal auth.Principal
 	if !sigOK {
+		// Only apply shared Bearer auth lockout when an Authorization header is actually presented,
+		// so expired signed URLs in browser UIs never lock out valid POST /mcp calls from the same IP.
+		if strings.TrimSpace(r.Header.Get("Authorization")) == "" {
+			writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "invalid or expired artifact signature"})
+			return
+		}
 		if m.guard.IsAuthBlocked(ip) {
 			writeJSON(w, http.StatusTooManyRequests, map[string]any{"error": "too many authentication failures"})
 			return

@@ -262,6 +262,7 @@ func (m *Manager) SaveBytes(ownerRole, taskID, filename, mimeType string, data [
 		if qErr != nil {
 			return nil, fmt.Errorf("storage quota check failed")
 		}
+		used += max(int64(0), m.inFlightBytes.Load()-int64(len(data)))
 		if used+int64(len(data)) > cfg.MaxArtifactDiskBytes {
 			return nil, fmt.Errorf("%w (%d/%d bytes)", store.ErrQuotaExceeded, used, cfg.MaxArtifactDiskBytes)
 		}
@@ -323,6 +324,7 @@ func (m *Manager) SaveReader(ownerRole, taskID, filename, mimeType string, r io.
 		if qErr != nil {
 			return nil, fmt.Errorf("storage quota check failed")
 		}
+		used += max(int64(0), m.inFlightBytes.Load()-maxBytes)
 		remainingQuota = cfg.MaxArtifactDiskBytes - used
 		if remainingQuota <= 0 {
 			return nil, fmt.Errorf("%w (%d/%d bytes)", store.ErrQuotaExceeded, used, cfg.MaxArtifactDiskBytes)

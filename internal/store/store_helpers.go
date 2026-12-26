@@ -186,17 +186,45 @@ func (s *Store) CanTaskAccessArtifact(a *Artifact, taskID string) bool {
 	return err == nil && ok == 1
 }
 
-// CheckArtifactsAccessForTask strictly confines task-scoped tokens to artifacts linked to scopedTaskID.
+// CheckArtifactsAccessForTask strictly confines task-scoped tokens to artifacts linked to scopedTaskID in one batched query.
 func (s *Store) CheckArtifactsAccessForTask(arts map[string]*Artifact, ids []string, role, scopedTaskID string) error {
 	if scopedTaskID == "" {
 		return s.CheckArtifactsAccess(arts, ids, role)
 	}
+	var needLinkCheck []string
 	for _, id := range ids {
 		a := arts[id]
 		if a == nil {
 			return fmt.Errorf("artifact %q not found", id)
 		}
-		if !s.CanTaskAccessArtifact(a, scopedTaskID) {
+		if a.TaskID != scopedTaskID {
+			needLinkCheck = append(needLinkCheck, id)
+		}
+	}
+	if len(needLinkCheck) == 0 {
+		return nil
+	}
+	args := make([]any, 0, len(needLinkCheck)+1)
+	args = append(args, scopedTaskID)
+	for _, id := range needLinkCheck {
+		args = append(args, id)
+	}
+	ph := strings.TrimRight(strings.Repeat("?,", len(needLinkCheck)), ",")
+	// #nosec G202 -- placeholder string contains only "?,..." tokens; values are bound parameters.
+	rows, err := s.rdb.Query(`SELECT artifact_id FROM task_artifacts WHERE task_id=? AND artifact_id IN (`+ph+`)`, args...)
+	if err != nil {
+		return err
+	}
+	linked := make(map[string]bool, len(needLinkCheck))
+	for rows.Next() {
+		var aid string
+		if rows.Scan(&aid) == nil {
+			linked[aid] = true
+		}
+	}
+	_ = rows.Close()
+	for _, id := range needLinkCheck {
+		if !linked[id] {
 			return fmt.Errorf("forbidden artifact %q", id)
 		}
 	}

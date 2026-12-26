@@ -180,19 +180,27 @@ func (b *Bridge) cfgNow() *config.Config {
 	return b.cfgPtr.Load()
 }
 
-// UpdateConfig atomically swaps the live runtime configuration snapshot and rebuilds TLS clients when CA paths change.
+// UpdateConfig atomically swaps the live runtime configuration snapshot, refreshes TLS CA bundles
+// (even when rotated in place at the same path), closes old idle connections, and invalidates LS cache if home changed.
 func (b *Bridge) UpdateConfig(cfg *config.Config) {
 	if cfg == nil {
 		return
 	}
 	old := b.cfgPtr.Load()
 	b.cfgPtr.Store(cfg)
-	if old == nil || old.DaemonCAFile != cfg.DaemonCAFile || old.LanguageServerCAFile != cfg.LanguageServerCAFile {
-		lsClient, lsErr, dmClient, dmErr := buildHTTPClients(cfg)
-		b.lsClientPtr.Store(lsClient)
-		b.dmClientPtr.Store(dmClient)
-		b.lsErrPtr.Store(&lsErr)
-		b.dmErrPtr.Store(&dmErr)
+	if old == nil || old.AntigravityHome != cfg.AntigravityHome {
+		b.invalidateLS()
+	}
+	lsClient, lsErr, dmClient, dmErr := buildHTTPClients(cfg)
+	oldLS := b.lsClientPtr.Swap(lsClient)
+	oldDM := b.dmClientPtr.Swap(dmClient)
+	b.lsErrPtr.Store(&lsErr)
+	b.dmErrPtr.Store(&dmErr)
+	if oldLS != nil {
+		oldLS.CloseIdleConnections()
+	}
+	if oldDM != nil {
+		oldDM.CloseIdleConnections()
 	}
 }
 

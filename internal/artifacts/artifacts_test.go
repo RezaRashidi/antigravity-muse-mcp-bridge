@@ -141,7 +141,22 @@ func TestMIMEHardeningReaperConfinementAndScopedUploadSession(t *testing.T) {
 		t.Fatal("earlyChunk0Allowed must reject 40-byte fake PNG")
 	}
 
-	// 9. Auth-fail lockout on /artifacts rejects even valid token after repeated invalid guesses.
+	// 9. Expired signed URLs without Authorization header MUST NOT trigger global IP auth lockout.
+	for i := 0; i < 20; i++ {
+		resExp, err := http.Get(ts.URL + "/artifacts/art_expired000?exp=1&sig=deadbeef")
+		if err != nil {
+			t.Fatal(err)
+		}
+		resExp.Body.Close()
+		if resExp.StatusCode != http.StatusUnauthorized {
+			t.Fatalf("expired signed URL should return 401 without IP lockout, got %d on iter %d", resExp.StatusCode, i)
+		}
+	}
+	if guard.IsAuthBlocked("127.0.0.1") {
+		t.Fatal("expired signed URLs without Authorization must not lock out IP")
+	}
+
+	// 10. Auth-fail lockout on /artifacts rejects even valid token after repeated invalid Bearer guesses.
 	for i := 0; i < 17; i++ {
 		rBad, _ := http.NewRequest(http.MethodPost, ts.URL+"/artifacts", nil)
 		rBad.Header.Set("Authorization", "Bearer bad_guess")

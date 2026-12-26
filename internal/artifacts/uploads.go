@@ -281,12 +281,15 @@ func (m *Manager) handleUploadByID(w http.ResponseWriter, r *http.Request) {
 	}
 	newOff := offset + n
 
-	// Validate chunk 0 immediately: full sniff when enough bytes arrive, or early reject on tiny trick chunks.
+	// Validate chunk 0 immediately: require >= 32 bytes on binary formats (when total_size >= 32)
+	// so tiny trick chunks cannot bypass early magic-byte rejection.
 	if offset == 0 && sniff != nil {
 		reject := false
 		if len(sniff.buf) >= sniffWindow || newOff == u.TotalSize {
 			_, _, okMIME := normalizeAllowedMIME(u.MimeType, sniff.buf)
 			reject = !okMIME
+		} else if u.TotalSize >= 32 && len(sniff.buf) < 32 && !isTextMIME(u.MimeType) {
+			reject = true
 		} else {
 			reject = !earlyChunk0Allowed(u.MimeType, sniff.buf)
 		}

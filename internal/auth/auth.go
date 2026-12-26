@@ -74,9 +74,11 @@ type Guard struct {
 	tokenMu sync.RWMutex
 	tokens  []hashedToken
 
-	rateMu           sync.Mutex
+	tokMu            sync.Mutex
 	tokBuckets       *lru.Cache[string, *rate.Limiter]
+	ipMu             sync.Mutex
 	ipBuckets        *lru.Cache[string, *rate.Limiter]
+	authFailMu       sync.Mutex
 	authFailBuckets  *lru.Cache[string, *rate.Limiter]
 	authBlockedUntil *lru.Cache[string, time.Time]
 
