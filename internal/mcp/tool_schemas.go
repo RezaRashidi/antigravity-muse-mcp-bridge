@@ -15,7 +15,8 @@ func (s *Server) buildInstructions(role string) string {
 				"generate_image (prompt, aspect_ratio, count<=4, reference artifact_ids), edit_image (prompt, artifact_ids), "+
 				"generate_video (prompt, aspect_ratio, clips<=6 with generated audio, reference artifact_ids), "+
 				"text_to_speech (voice/TTS audio file), transcribe (audio/video -> text), plus research, code_task, browser_task, document_task. "+
-				"Register local files via upload_artifact(local_path, task_id) -> artifact_id (task_id required for brain files). Wait for completion with wait_task_result(task_id, timeout_sec=25) or get_task. "+
+				"Register local files via upload_artifact(local_path, task_id) -> artifact_id (task_id required for brain files). "+
+				"For long-running Muse jobs (especially generate_video or deep research) started mid-coding, pass origin_conversation_id (your conversation ID) and do NOT block in a long wait_task_result loop — the bridge automatically notifies Antigravity in a read-only conversation in the same project upon completion (notify_on_complete defaults to auto: skips popup if you already called wait_task_result/get_task). "+
 				"Artifacts endpoint: %s/artifacts (multipart field 'file' -> 201 {\"artifact_id\",...}).",
 			base,
 		)
@@ -64,17 +65,19 @@ func (s *Server) toolsForRole(role string) []toolDef {
 		}
 	}
 	createProps := map[string]any{
-		"kind":            kindProp,
-		"prompt":          map[string]any{"type": "string", "description": "Clear task instructions"},
-		"params":          map[string]any{"type": "object", "description": paramsDesc},
-		"priority":        map[string]any{"type": "string", "enum": []string{"low", "normal", "high", "urgent"}, "description": "Optional queue priority (default normal)"},
-		"deadline_at":     map[string]any{"type": "string", "description": "Optional RFC3339 deadline for urgent ordering"},
-		"project_key":     map[string]any{"type": "string", "description": "Optional allowlisted project key"},
-		"git_branch":      map[string]any{"type": "string", "description": "Optional git branch name"},
-		"model":           map[string]any{"type": "string", "description": modelDesc},
-		"artifact_ids":    map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": artHint},
-		"idempotency_key": map[string]any{"type": "string"},
-		"parent_task_id":  map[string]any{"type": "string"},
+		"kind":                   kindProp,
+		"prompt":                 map[string]any{"type": "string", "description": "Clear task instructions"},
+		"params":                 map[string]any{"type": "object", "description": paramsDesc},
+		"priority":               map[string]any{"type": "string", "enum": []string{"low", "normal", "high", "urgent"}, "description": "Optional queue priority (default normal)"},
+		"deadline_at":            map[string]any{"type": "string", "description": "Optional RFC3339 deadline for urgent ordering"},
+		"project_key":            map[string]any{"type": "string", "description": "Optional allowlisted project key"},
+		"git_branch":             map[string]any{"type": "string", "description": "Optional git branch name"},
+		"model":                  map[string]any{"type": "string", "description": modelDesc},
+		"artifact_ids":           map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": artHint},
+		"idempotency_key":        map[string]any{"type": "string"},
+		"parent_task_id":         map[string]any{"type": "string"},
+		"notify_on_complete":     map[string]any{"type": "boolean", "description": "Antigravity->Muse only: true=always notify on done/failed/canceled/needs_input, false=never notify, omitted=auto (notify after 5s only if caller is not waiting and has not fetched result)"},
+		"origin_conversation_id": map[string]any{"type": "string", "description": "Optional calling Antigravity conversation ID so completion notifications open in the same allowlisted project and link back"},
 	}
 	createReq := []string{"kind", "prompt"}
 	if role == config.RoleAdmin {

@@ -146,6 +146,8 @@ func (s *Store) PruneOldRecords(auditRetentionDays, taskRetentionDays int) {
 	taskCutoff := time.Now().UTC().AddDate(0, 0, -taskRetentionDays).Format(time.RFC3339)
 	s.deleteInBatches(`DELETE FROM tasks WHERE id IN (SELECT id FROM tasks WHERE status IN (?, ?, ?) AND updated_at < ? LIMIT 500)`,
 		StatusDone, StatusFailed, StatusCanceled, taskCutoff)
+	s.deleteInBatches(`DELETE FROM task_notifications WHERE id IN (SELECT id FROM task_notifications WHERE status IN (?, ?, ?) AND updated_at < ? LIMIT 500)`,
+		NotifyStatusSent, NotifyStatusSkipped, NotifyStatusFailed, taskCutoff)
 }
 
 func (s *Store) deleteInBatches(query string, args ...any) {
@@ -215,7 +217,7 @@ func (s *Store) AddMessageWithPrevConv(taskID, fromRole, body string, artifactID
 	prevConvID := ""
 	if t.Status == StatusNeedsInput && !t.RequiresHumanApproval && fromRole != t.ToRole {
 		prevConvID = t.AgyConversationID
-		uRes, uErr := tx.Exec(`UPDATE tasks SET status=?, agy_conversation_id='', updated_at=? WHERE id=? AND status=? AND requires_human_approval=0`,
+		uRes, uErr := tx.Exec(`UPDATE tasks SET status=?, agy_conversation_id='', result_fetched_at='', updated_at=? WHERE id=? AND status=? AND requires_human_approval=0`,
 			StatusQueued, now, taskID, StatusNeedsInput)
 		if uErr != nil {
 			return nil, "", uErr

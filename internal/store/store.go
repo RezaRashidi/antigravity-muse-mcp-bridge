@@ -294,6 +294,14 @@ func (s *Store) Subscribe(keys ...string) (<-chan struct{}, func()) {
 	return ch, unsub
 }
 
+// HasWaiter reports whether at least one live subscriber (e.g. wait_task_result) is currently waiting on key.
+func (s *Store) HasWaiter(key string) bool {
+	s.wakeMu.Lock()
+	n := len(s.waiters[key])
+	s.wakeMu.Unlock()
+	return n > 0
+}
+
 // Notify wakes all waiters subscribed to key without spawning goroutines or closing shared channels.
 func (s *Store) Notify(key string) {
 	s.wakeMu.Lock()

@@ -60,6 +60,9 @@ CREATE TABLE IF NOT EXISTS tasks (
 	model TEXT NOT NULL DEFAULT '',
 	artifact_ids_json TEXT NOT NULL DEFAULT '[]',
 	agy_conversation_id TEXT NOT NULL DEFAULT '',
+	notify_mode TEXT NOT NULL DEFAULT '',
+	origin_conversation_id TEXT NOT NULL DEFAULT '',
+	result_fetched_at TEXT NOT NULL DEFAULT '',
 	requires_human_approval INTEGER NOT NULL DEFAULT 0,
 	human_approved INTEGER,
 	question TEXT NOT NULL DEFAULT '',
@@ -152,6 +155,26 @@ CREATE TABLE IF NOT EXISTS audit_log (
 	created_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_audit_created ON audit_log(created_at);
+
+CREATE TABLE IF NOT EXISTS task_notifications (
+	id INTEGER PRIMARY KEY AUTOINCREMENT,
+	task_id TEXT NOT NULL,
+	run_gen INTEGER NOT NULL DEFAULT 0,
+	event TEXT NOT NULL,
+	target_role TEXT NOT NULL,
+	status TEXT NOT NULL DEFAULT 'pending',
+	attempts INTEGER NOT NULL DEFAULT 0,
+	next_attempt_at INTEGER NOT NULL DEFAULT 0,
+	lease_expires_at INTEGER NOT NULL DEFAULT 0,
+	notified_conv_id TEXT NOT NULL DEFAULT '',
+	last_error TEXT NOT NULL DEFAULT '',
+	created_at TEXT NOT NULL,
+	updated_at TEXT NOT NULL,
+	UNIQUE(task_id, event, run_gen),
+	FOREIGN KEY(task_id) REFERENCES tasks(id) ON DELETE CASCADE
+);
+CREATE INDEX IF NOT EXISTS idx_notif_pending ON task_notifications(status, next_attempt_at);
+CREATE INDEX IF NOT EXISTS idx_notif_lease ON task_notifications(status, lease_expires_at);
 `
 	if _, err := db.Exec(ddl); err != nil {
 		return fmt.Errorf("init schema: %w", err)
@@ -214,7 +237,18 @@ CREATE INDEX IF NOT EXISTS idx_audit_created ON audit_log(created_at);
 		if _, err := db.Exec(`CREATE INDEX IF NOT EXISTS idx_tasks_priority ON tasks(to_role, status, priority DESC, deadline_at ASC, created_at ASC)`); err != nil {
 			return fmt.Errorf("create idx_tasks_priority: %w", err)
 		}
-		if _, err := db.Exec(`PRAGMA user_version = 5`); err != nil {
+	}
+	if schemaVer < 6 {
+		for _, col := range []struct{ name, def string }{
+			{"notify_mode", "notify_mode TEXT NOT NULL DEFAULT ''"},
+			{"origin_conversation_id", "origin_conversation_id TEXT NOT NULL DEFAULT ''"},
+			{"result_fetched_at", "result_fetched_at TEXT NOT NULL DEFAULT ''"},
+		} {
+			if err := ensureColumn(db, "tasks", col.name, col.def); err != nil {
+				return fmt.Errorf("migrate tasks.%s: %w", col.name, err)
+			}
+		}
+		if _, err := db.Exec(`PRAGMA user_version = 6`); err != nil {
 			return fmt.Errorf("set schema version: %w", err)
 		}
 	}

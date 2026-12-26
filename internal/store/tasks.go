@@ -44,6 +44,9 @@ func computeIdempHash(in CreateTaskInput, paramsStr string) string {
 	if effPrio != PriorityNormal || in.DeadlineAt != "" {
 		base += fmt.Sprintf("\x00%d\x00%s", effPrio, in.DeadlineAt)
 	}
+	if in.NotifyModeSet || in.OriginConversationID != "" {
+		base += "\x00" + in.NotifyMode + "\x00" + in.OriginConversationID
+	}
 	_, _ = h.Write([]byte(base))
 	return hex.EncodeToString(h.Sum(nil))
 }
@@ -133,11 +136,11 @@ func (s *Store) CreateTask(in CreateTaskInput) (*Task, bool, error) {
 INSERT INTO tasks (
 	id, parent_task_id, root_task_id, hop_count, idempotency_key, idemp_hash,
 	from_role, to_role, kind, status, priority, deadline_at, prompt, params_json,
-	project_key, git_branch, model, artifact_ids_json, created_at, updated_at
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+	project_key, git_branch, model, artifact_ids_json, notify_mode, origin_conversation_id, created_at, updated_at
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		id, in.ParentTaskID, rootID, hopCount, in.IdempotencyKey, idempHash,
 		in.FromRole, in.ToRole, in.Kind, StatusQueued, prio, in.DeadlineAt, in.Prompt, paramsStr,
-		in.ProjectKey, in.GitBranch, in.Model, string(artJSON), now, now,
+		in.ProjectKey, in.GitBranch, in.Model, string(artJSON), in.NotifyMode, in.OriginConversationID, now, now,
 	)
 	if err != nil {
 		return nil, false, fmt.Errorf("insert task: %w", err)
@@ -150,25 +153,27 @@ INSERT INTO tasks (
 	}
 
 	t := &Task{
-		ID:             id,
-		ParentTaskID:   in.ParentTaskID,
-		RootTaskID:     rootID,
-		HopCount:       hopCount,
-		IdempotencyKey: in.IdempotencyKey,
-		FromRole:       in.FromRole,
-		ToRole:         in.ToRole,
-		Kind:           in.Kind,
-		Status:         StatusQueued,
-		Priority:       prio,
-		DeadlineAt:     in.DeadlineAt,
-		Prompt:         in.Prompt,
-		Params:         paramsRaw,
-		ProjectKey:     in.ProjectKey,
-		GitBranch:      in.GitBranch,
-		Model:          in.Model,
-		ArtifactIDs:    arts,
-		CreatedAt:      now,
-		UpdatedAt:      now,
+		ID:                   id,
+		ParentTaskID:         in.ParentTaskID,
+		RootTaskID:           rootID,
+		HopCount:             hopCount,
+		IdempotencyKey:       in.IdempotencyKey,
+		FromRole:             in.FromRole,
+		ToRole:               in.ToRole,
+		Kind:                 in.Kind,
+		Status:               StatusQueued,
+		Priority:             prio,
+		DeadlineAt:           in.DeadlineAt,
+		Prompt:               in.Prompt,
+		Params:               paramsRaw,
+		ProjectKey:           in.ProjectKey,
+		GitBranch:            in.GitBranch,
+		Model:                in.Model,
+		ArtifactIDs:          arts,
+		NotifyMode:           in.NotifyMode,
+		OriginConversationID: in.OriginConversationID,
+		CreatedAt:            now,
+		UpdatedAt:            now,
 	}
 	s.Notify(in.ToRole)
 	return t, false, nil
@@ -281,21 +286,8 @@ func (s *Store) claimQueuedInternal(toRole, workerID string, leaseSec int, exclu
 	defer func() { _ = tx.Rollback() }()
 
 	now := nowRFC3339()
-	// Enforce deadline_at: expire any overdue queued tasks before claiming and notify waiters after commit.
-	var expiredIDs []string
-	if eRows, eErr := tx.Query(`SELECT id FROM tasks WHERE to_role=? AND status=? AND deadline_at != '' AND deadline_at < ?`, toRole, StatusQueued, now); eErr == nil {
-		for eRows.Next() {
-			var eid string
-			if eRows.Scan(&eid) == nil {
-				expiredIDs = append(expiredIDs, eid)
-			}
-		}
-		_ = eRows.Close()
-	}
-	if len(expiredIDs) > 0 {
-		_, _ = tx.Exec(`UPDATE tasks SET status=?, summary='task missed deadline before execution', error_msg='deadline_exceeded', updated_at=? WHERE to_role=? AND status=? AND deadline_at != '' AND deadline_at < ?`,
-			StatusFailed, now, toRole, StatusQueued, now)
-	}
+	// Enforce deadline_at: expire any overdue queued tasks before claiming and notify waiters/outbox after commit.
+	expiredIDs, notifAdded, _ := expireOverdueTasksTx(tx, toRole, now)
 	if reclaimExpired {
 		if _, err := tx.Exec(`UPDATE tasks SET status=?, claimed_by='', lease_expires_at=0, agy_conversation_id='', updated_at=? WHERE to_role=? AND status=? AND lease_expires_at > 0 AND lease_expires_at <= ?`,
 			StatusQueued, now, toRole, StatusRunning, nowUnix); err != nil {
@@ -326,6 +318,9 @@ func (s *Store) claimQueuedInternal(toRole, workerID string, leaseSec int, exclu
 		for _, eid := range expiredIDs {
 			s.Notify("task:" + eid)
 		}
+		if notifAdded {
+			s.Notify(NotifyKeyAntigravity)
+		}
 		return nil, nil
 	}
 	if err != nil {
@@ -349,6 +344,9 @@ func (s *Store) claimQueuedInternal(toRole, workerID string, leaseSec int, exclu
 	}
 	for _, eid := range expiredIDs {
 		s.Notify("task:" + eid)
+	}
+	if notifAdded {
+		s.Notify(NotifyKeyAntigravity)
 	}
 	return t, nil
 }

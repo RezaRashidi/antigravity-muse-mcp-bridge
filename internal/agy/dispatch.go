@@ -79,6 +79,12 @@ func (b *Bridge) RunScheduler(ctx context.Context) {
 		}
 	}()
 
+	b.dispatchWG.Add(1)
+	go func() {
+		defer b.dispatchWG.Done()
+		b.runNotificationLoop(ctx)
+	}()
+
 	tick := time.NewTicker(5 * time.Second)
 	defer tick.Stop()
 	wakeCh, unsub := b.store.Subscribe(config.RoleAntigravity)

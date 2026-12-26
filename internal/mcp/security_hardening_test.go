@@ -773,15 +773,15 @@ func TestRound2SecurityAndReliabilityFixes(t *testing.T) {
 		t.Fatalf("expected 201 on 64-chunk complete, got %d", respComp.StatusCode)
 	}
 
-	// 8. PRAGMA user_version is set to 5 so schema migrations do not re-run on every startup.
+	// 8. PRAGMA user_version is set to 6 so schema migrations do not re-run on every startup.
 	rawDB, err := sql.Open("sqlite3", h.cfg.DBPath)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer rawDB.Close()
 	var ver int
-	if err := rawDB.QueryRow(`PRAGMA user_version`).Scan(&ver); err != nil || ver != 5 {
-		t.Fatalf("expected PRAGMA user_version=5, got %d err=%v", ver, err)
+	if err := rawDB.QueryRow(`PRAGMA user_version`).Scan(&ver); err != nil || ver != 6 {
+		t.Fatalf("expected PRAGMA user_version=6, got %d err=%v", ver, err)
 	}
 
 	// 9. Phase 1-3: CrossOriginProtection (Sec-Fetch-Site), LoadCredential=, and ephemeral task-scoped tokens.
@@ -966,5 +966,25 @@ func TestRound2SecurityAndReliabilityFixes(t *testing.T) {
 	_ = os.WriteFile(compatPath, []byte(`{"public_url":"http://127.0.0.1:43100","signing_key_id":"k1","previous_signing_key_id":"k0"}`), 0o600)
 	if _, err := config.LoadRaw(compatPath); err != nil {
 		t.Fatalf("legacy signing_key_id config must load without error: %v", err)
+	}
+
+	// 14. Notification input guards: muse cannot enable notify_on_complete, and invalid origin_conversation_id is rejected.
+	_, museNotif := h.callMCP(t, h.museToken, "", "", map[string]any{
+		"jsonrpc": "2.0", "id": 235, "method": "tools/call",
+		"params": map[string]any{"name": "create_task", "arguments": map[string]any{
+			"kind": "general", "prompt": "hi", "notify_on_complete": true,
+		}},
+	})
+	if _, isErr := decodeToolResult(t, museNotif); !isErr {
+		t.Fatal("muse must not be allowed to set notify_on_complete=true")
+	}
+	_, badOrig := h.callMCP(t, h.agyToken, "", "", map[string]any{
+		"jsonrpc": "2.0", "id": 236, "method": "tools/call",
+		"params": map[string]any{"name": "create_task", "arguments": map[string]any{
+			"kind": "research", "prompt": "hi", "origin_conversation_id": "../evil",
+		}},
+	})
+	if _, isErr := decodeToolResult(t, badOrig); !isErr {
+		t.Fatal("invalid origin_conversation_id with path traversal must be rejected")
 	}
 }

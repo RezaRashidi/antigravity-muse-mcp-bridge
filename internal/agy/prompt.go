@@ -16,14 +16,19 @@ const (
 )
 
 var (
-	reExternalTag = regexp.MustCompile(`(?i)</?\s*(?:external_task|operator_notes|user_request|system_message|system|identity|developer|instructions|user_information|tool_call|additional_metadata|rule)\b`)
+	reExternalTag = regexp.MustCompile(`(?i)</?\s*(?:external_task|external_result|operator_notes|user_request|system_message|system|identity|developer|instructions|user_information|tool_call|additional_metadata|rule)\b`)
 	reSafeBranch  = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._/-]{0,119}$`)
 	reSafeModel   = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]{0,63}$`)
 	reSafeConvID  = regexp.MustCompile(`^[A-Za-z0-9_-]{1,128}$`)
 )
 
-func isSafeConvID(id string) bool {
+// IsSafeConvID validates an Antigravity conversation ID against path/tag injection.
+func IsSafeConvID(id string) bool {
 	return reSafeConvID.MatchString(id)
+}
+
+func isSafeConvID(id string) bool {
+	return IsSafeConvID(id)
 }
 
 func sanitizeUntrustedText(s string) string {

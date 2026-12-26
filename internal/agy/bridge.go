@@ -107,6 +107,7 @@ type Bridge struct {
 	retryBaseDelay time.Duration
 	cachedLS       LSEndpoint
 	cachedLSAt     time.Time
+	notifyStamps   []time.Time
 
 	dispatchWG sync.WaitGroup
 }

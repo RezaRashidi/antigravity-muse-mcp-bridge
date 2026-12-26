@@ -186,3 +186,111 @@ func TestClaimExcludingAndAsyncAuditFlush(t *testing.T) {
 		t.Fatalf("PriorityLow vs PriorityNormal with same idempotency_key must return ErrIdempotencyConflict, got %v", err)
 	}
 }
+
+func TestNotificationOutboxInvariants(t *testing.T) {
+	st, err := Open(filepath.Join(t.TempDir(), "notif.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	// 1. Always-mode task enqueues durable outbox row on deliver, once per (task_id, event, run_gen).
+	tk, _, err := st.CreateTask(CreateTaskInput{
+		FromRole:             config.RoleAntigravity,
+		ToRole:               config.RoleMuse,
+		Kind:                 "research",
+		Prompt:               "deep research",
+		NotifyMode:           NotifyModeAlways,
+		NotifyModeSet:        true,
+		OriginConversationID: "conv_origin_1",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.ClaimNextQueuedTask(config.RoleMuse, "muse-1", 180); err != nil {
+		t.Fatal(err)
+	}
+	// RequestInput -> needs_input notification (run_gen=1).
+	if _, err := st.RequestInput(tk.ID, config.RoleMuse, "clarify scope?", false); err != nil {
+		t.Fatal(err)
+	}
+	n1, err := st.ClaimNextNotification(config.RoleAntigravity, 60)
+	if err != nil || n1 == nil || n1.Event != StatusNeedsInput {
+		t.Fatalf("expected needs_input notification, got %+v err=%v", n1, err)
+	}
+	// Muse reading result MUST NOT mark result_fetched_at for antigravity sender.
+	st.MarkResultFetched(tk.ID, config.RoleMuse)
+	if got, _ := st.GetTask(tk.ID); got.ResultFetchedAt != "" {
+		t.Fatalf("muse MarkResultFetched must not suppress antigravity notification, got %q", got.ResultFetchedAt)
+	}
+	st.MarkResultFetched(tk.ID, config.RoleAntigravity)
+	if got, _ := st.GetTask(tk.ID); got.ResultFetchedAt == "" {
+		t.Fatal("antigravity MarkResultFetched should record result_fetched_at")
+	}
+	if err := st.MarkNotificationSent(n1.ID, "conv_notif_1"); err != nil {
+		t.Fatal(err)
+	}
+	// Resume via AddMessage resets result_fetched_at -> claim (run_gen=2) -> deliver done enqueues done notification.
+	if _, err := st.AddMessage(tk.ID, config.RoleAntigravity, "focus on Go", nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.ClaimNextQueuedTask(config.RoleMuse, "muse-1", 180); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := st.DeliverResultFenced(tk.ID, config.RoleMuse, 0, StatusDone, "all done", nil, true, "", nil); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := st.GetTask(tk.ID); got.ResultFetchedAt != "" {
+		t.Fatal("deliver_result must reset result_fetched_at for new terminal state")
+	}
+	n2, err := st.ClaimNextNotification(config.RoleAntigravity, 60)
+	if err != nil || n2 == nil || n2.Event != StatusDone {
+		t.Fatalf("expected done notification after resume, got %+v err=%v", n2, err)
+	}
+	// Simulate crash in sending state (expired lease) -> reclaimed on next ClaimNextNotification.
+	if _, err := st.wdb.Exec(`UPDATE task_notifications SET lease_expires_at=1, next_attempt_at=0 WHERE id=?`, n2.ID); err != nil {
+		t.Fatal(err)
+	}
+	// Force next_attempt_at=0 after reclaim check by verifying reclaim transitions sending->pending cleanly.
+	if _, err := st.ClaimNextNotification(config.RoleAntigravity, 60); err != nil {
+		t.Fatal(err)
+	}
+	var stAfter string
+	if err := st.rdb.QueryRow(`SELECT status FROM task_notifications WHERE id=?`, n2.ID).Scan(&stAfter); err != nil || stAfter != NotifyStatusPending {
+		t.Fatalf("expired sending lease should reclaim to pending, got %q err=%v", stAfter, err)
+	}
+
+	// 2. Self-cancel by from_role does NOT enqueue notification; cancel by muse DOES.
+	tkSelf, _, _ := st.CreateTask(CreateTaskInput{FromRole: config.RoleAntigravity, ToRole: config.RoleMuse, Kind: "research", Prompt: "self", NotifyMode: NotifyModeAlways, NotifyModeSet: true})
+	_, _, _ = st.CancelTaskByActor(tkSelf.ID, config.RoleAntigravity, "changed mind")
+	tkPeer, _, _ := st.CreateTask(CreateTaskInput{FromRole: config.RoleAntigravity, ToRole: config.RoleMuse, Kind: "research", Prompt: "peer", NotifyMode: NotifyModeAlways, NotifyModeSet: true})
+	_, _, _ = st.CancelTaskByActor(tkPeer.ID, config.RoleMuse, "cannot process")
+	nPeer, err := st.ClaimNextNotification(config.RoleAntigravity, 60)
+	if err != nil || nPeer == nil || nPeer.TaskID != tkPeer.ID || nPeer.Event != StatusCanceled {
+		t.Fatalf("expected peer-canceled notification for %s (not self-cancel %s), got %+v err=%v", tkPeer.ID, tkSelf.ID, nPeer, err)
+	}
+
+	// 3. ExpireOverdueTasks transitions queued overdue task to failed and enqueues notification.
+	tkOver, _, _ := st.CreateTask(CreateTaskInput{FromRole: config.RoleAntigravity, ToRole: config.RoleMuse, Kind: "research", Prompt: "late", DeadlineAt: "2020-01-01T00:00:00Z", NotifyMode: NotifyModeAlways, NotifyModeSet: true})
+	expired, err := st.ExpireOverdueTasks(config.RoleMuse)
+	if err != nil || len(expired) != 1 || expired[0] != tkOver.ID {
+		t.Fatalf("expected overdue %s expired, got %v err=%v", tkOver.ID, expired, err)
+	}
+	nOver, err := st.ClaimNextNotification(config.RoleAntigravity, 60)
+	if err != nil || nOver == nil || nOver.TaskID != tkOver.ID || nOver.Event != StatusFailed {
+		t.Fatalf("expected failed notification for overdue task, got %+v err=%v", nOver, err)
+	}
+
+	// 4. HasWaiter accurately tracks live subscribers.
+	if st.HasWaiter("task:w1") {
+		t.Fatal("expected HasWaiter=false before Subscribe")
+	}
+	_, unsub := st.Subscribe("task:w1")
+	if !st.HasWaiter("task:w1") {
+		t.Fatal("expected HasWaiter=true while subscribed")
+	}
+	unsub()
+	if st.HasWaiter("task:w1") {
+		t.Fatal("expected HasWaiter=false after unsub")
+	}
+}

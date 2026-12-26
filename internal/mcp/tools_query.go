@@ -131,6 +131,9 @@ func (s *Server) toolGetTask(ctx context.Context, req *sdkmcp.CallToolRequest) (
 	if p.Role != config.RoleAdmin && t.FromRole != p.Role && t.ToRole != p.Role {
 		return toolErr("task not found")
 	}
+	if isTaskResultReady(t.Status) {
+		s.store.MarkResultFetched(t.ID, p.Role)
+	}
 	return toolOK(s.buildTaskPayloadPaged(t, p.Role, in.MessageLimit, in.MessageAfterID, nil))
 }
 
@@ -234,6 +237,7 @@ func (s *Server) toolWaitTaskResult(ctx context.Context, req *sdkmcp.CallToolReq
 			return toolErr(errMsg)
 		}
 		if ready != nil {
+			s.store.MarkResultFetched(ready.ID, p.Role)
 			return toolOK(s.buildTaskPayload(ready, p.Role, map[string]any{"timed_out": false}))
 		}
 		select {
@@ -241,10 +245,14 @@ func (s *Server) toolWaitTaskResult(ctx context.Context, req *sdkmcp.CallToolReq
 			return toolOK(map[string]any{"task": nil, "pending_task_ids": ids, "timed_out": true})
 		case <-deadline.C:
 			if ready, errMsg := checkReady(); errMsg == "" && ready != nil {
+				s.store.MarkResultFetched(ready.ID, p.Role)
 				return toolOK(s.buildTaskPayload(ready, p.Role, map[string]any{"timed_out": false}))
 			}
 			if len(ids) == 1 {
 				if fresh, gErr := s.store.GetTask(ids[0]); gErr == nil {
+					if isTaskResultReady(fresh.Status) {
+						s.store.MarkResultFetched(fresh.ID, p.Role)
+					}
 					return toolOK(s.buildTaskPayload(fresh, p.Role, map[string]any{"timed_out": !isTaskResultReady(fresh.Status)}))
 				}
 			}

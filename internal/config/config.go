@@ -81,6 +81,7 @@ type Config struct {
 	AntigravityHome            string                   `json:"antigravity_home"`
 	AllowedUploadDirs          []string                 `json:"allowed_upload_dirs,omitempty"`
 	AutoArchiveDone            bool                     `json:"auto_archive_done"`
+	NotifyModel                string                   `json:"notify_model,omitempty"`
 }
 
 // DefaultConfig returns secure defaults for local/VPS deployment.

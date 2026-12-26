@@ -89,10 +89,10 @@ func (s *Store) RequestInput(taskID, actorRole, question string, requiresHuman b
 	now := nowRFC3339()
 	var res sql.Result
 	if actorRole == config.RoleAdmin {
-		res, err = tx.Exec(`UPDATE tasks SET status=?, question=?, requires_human_approval=?, human_approved=NULL, lease_expires_at=0, updated_at=? WHERE id=? AND status IN (?, ?)`,
+		res, err = tx.Exec(`UPDATE tasks SET status=?, question=?, requires_human_approval=?, human_approved=NULL, lease_expires_at=0, result_fetched_at='', updated_at=? WHERE id=? AND status IN (?, ?)`,
 			StatusNeedsInput, question, reqInt, now, taskID, StatusRunning, StatusQueued)
 	} else {
-		res, err = tx.Exec(`UPDATE tasks SET status=?, question=?, requires_human_approval=?, human_approved=NULL, lease_expires_at=0, updated_at=? WHERE id=? AND to_role=? AND status IN (?, ?)`,
+		res, err = tx.Exec(`UPDATE tasks SET status=?, question=?, requires_human_approval=?, human_approved=NULL, lease_expires_at=0, result_fetched_at='', updated_at=? WHERE id=? AND to_role=? AND status IN (?, ?)`,
 			StatusNeedsInput, question, reqInt, now, taskID, actorRole, StatusRunning, StatusQueued)
 	}
 	if err != nil {
@@ -105,10 +105,19 @@ func (s *Store) RequestInput(taskID, actorRole, question string, requiresHuman b
 		taskID, actorRole, question, now); err != nil {
 		return nil, err
 	}
+	var runGen int
+	var notifyMode, fromRole, toRole string
+	notifAdded := false
+	if tx.QueryRow(`SELECT run_gen, notify_mode, from_role, to_role FROM tasks WHERE id=?`, taskID).Scan(&runGen, &notifyMode, &fromRole, &toRole) == nil {
+		notifAdded, _ = enqueueNotificationTx(tx, taskID, runGen, notifyMode, fromRole, toRole, StatusNeedsInput, now)
+	}
 	if err := tx.Commit(); err != nil {
 		return nil, err
 	}
 	s.Notify("task:" + taskID)
+	if notifAdded {
+		s.Notify(NotifyKeyAntigravity)
+	}
 	return s.GetTask(taskID)
 }
 
@@ -146,7 +155,7 @@ func (s *Store) ApproveHumanTaskWithPrevConv(taskID string, approved bool, note 
 		errMsg = ""
 	}
 	now := nowRFC3339()
-	res, err := tx.Exec(`UPDATE tasks SET status=?, human_approved=?, error_msg=?, lease_expires_at=0, agy_conversation_id='', updated_at=? WHERE id=? AND status=?`,
+	res, err := tx.Exec(`UPDATE tasks SET status=?, human_approved=?, error_msg=?, lease_expires_at=0, agy_conversation_id='', result_fetched_at='', updated_at=? WHERE id=? AND status=?`,
 		nextStatus, appVal, errMsg, now, taskID, StatusNeedsInput)
 	if err != nil {
 		return nil, "", err
@@ -160,6 +169,10 @@ func (s *Store) ApproveHumanTaskWithPrevConv(taskID string, approved bool, note 
 			return nil, "", err
 		}
 	}
+	notifAdded := false
+	if !approved {
+		notifAdded, _ = enqueueNotificationTx(tx, t.ID, t.RunGen, t.NotifyMode, t.FromRole, t.ToRole, StatusCanceled, now)
+	}
 	if err := tx.Commit(); err != nil {
 		return nil, "", err
 	}
@@ -167,6 +180,9 @@ func (s *Store) ApproveHumanTaskWithPrevConv(taskID string, approved bool, note 
 		s.Notify(t.ToRole)
 	}
 	s.Notify("task:" + taskID)
+	if notifAdded {
+		s.Notify(NotifyKeyAntigravity)
+	}
 	updated, err := s.GetTask(taskID)
 	return updated, prevConvID, err
 }
@@ -280,17 +296,22 @@ func (s *Store) DeliverResultFenced(taskID, actorRole string, expectedRunGen int
 	if strings.TrimSpace(gitBranch) != "" {
 		branch = strings.TrimSpace(gitBranch)
 	}
-	if _, err := tx.Exec(`UPDATE tasks SET status=?, summary=?, result_artifact_ids_json=?, result_metadata_json=?, git_branch=?, error_msg=?, lease_expires_at=0, updated_at=? WHERE id=? AND status NOT IN (?, ?, ?)`,
-		status, summary, string(artJSON), metaStr, branch, errMsg, nowRFC3339(), taskID, StatusDone, StatusFailed, StatusCanceled); err != nil {
+	now := nowRFC3339()
+	if _, err := tx.Exec(`UPDATE tasks SET status=?, summary=?, result_artifact_ids_json=?, result_metadata_json=?, git_branch=?, error_msg=?, lease_expires_at=0, result_fetched_at='', updated_at=? WHERE id=? AND status NOT IN (?, ?, ?)`,
+		status, summary, string(artJSON), metaStr, branch, errMsg, now, taskID, StatusDone, StatusFailed, StatusCanceled); err != nil {
 		return nil, false, err
 	}
 	if err := insertTaskArtifacts(tx, taskID, arts); err != nil {
 		return nil, false, err
 	}
+	notifAdded, _ := enqueueNotificationTx(tx, t.ID, t.RunGen, t.NotifyMode, t.FromRole, t.ToRole, status, now)
 	if err := tx.Commit(); err != nil {
 		return nil, false, err
 	}
 	s.Notify("task:" + taskID)
+	if notifAdded {
+		s.Notify(NotifyKeyAntigravity)
+	}
 	updated, err := s.GetTask(taskID)
 	return updated, true, err
 }
@@ -303,6 +324,11 @@ func (s *Store) CancelTask(taskID, reason string) (*Task, error) {
 
 // CancelTaskWithChanged atomically cancels a task and reports whether it transitioned from a non-terminal state.
 func (s *Store) CancelTaskWithChanged(taskID, reason string) (*Task, bool, error) {
+	return s.CancelTaskByActor(taskID, "", reason)
+}
+
+// CancelTaskByActor atomically cancels a task and enqueues a notification only when canceled by someone other than from_role.
+func (s *Store) CancelTaskByActor(taskID, actorRole, reason string) (*Task, bool, error) {
 	tx, err := s.wdb.Begin()
 	if err != nil {
 		return nil, false, err
@@ -319,17 +345,25 @@ func (s *Store) CancelTaskWithChanged(taskID, reason string) (*Task, bool, error
 	if isTerminalStatus(t.Status) {
 		return t, false, nil
 	}
-	res, err := tx.Exec(`UPDATE tasks SET status=?, error_msg=?, lease_expires_at=0, updated_at=? WHERE id=? AND status NOT IN (?, ?, ?)`,
-		StatusCanceled, reason, nowRFC3339(), taskID, StatusDone, StatusFailed, StatusCanceled)
+	now := nowRFC3339()
+	res, err := tx.Exec(`UPDATE tasks SET status=?, error_msg=?, lease_expires_at=0, result_fetched_at='', updated_at=? WHERE id=? AND status NOT IN (?, ?, ?)`,
+		StatusCanceled, reason, now, taskID, StatusDone, StatusFailed, StatusCanceled)
 	if err != nil {
 		return nil, false, err
 	}
 	aff, _ := res.RowsAffected()
+	notifAdded := false
+	if aff > 0 && actorRole != t.FromRole {
+		notifAdded, _ = enqueueNotificationTx(tx, t.ID, t.RunGen, t.NotifyMode, t.FromRole, t.ToRole, StatusCanceled, now)
+	}
 	if err := tx.Commit(); err != nil {
 		return nil, false, err
 	}
 	if aff > 0 {
 		s.Notify("task:" + taskID)
+	}
+	if notifAdded {
+		s.Notify(NotifyKeyAntigravity)
 	}
 	updated, err := s.GetTask(taskID)
 	return updated, aff > 0, err

@@ -27,18 +27,20 @@ func (s *Server) toolCreateTask(ctx context.Context, req *sdkmcp.CallToolRequest
 		return toolErr("create_task rate limit exceeded")
 	}
 	var in struct {
-		Kind           string          `json:"kind"`
-		Prompt         string          `json:"prompt"`
-		Params         json.RawMessage `json:"params"`
-		Priority       string          `json:"priority"`
-		DeadlineAt     string          `json:"deadline_at"`
-		ProjectKey     string          `json:"project_key"`
-		GitBranch      string          `json:"git_branch"`
-		Model          string          `json:"model"`
-		ArtifactIDs    []string        `json:"artifact_ids"`
-		IdempotencyKey string          `json:"idempotency_key"`
-		ParentTaskID   string          `json:"parent_task_id"`
-		To             string          `json:"to"`
+		Kind                 string          `json:"kind"`
+		Prompt               string          `json:"prompt"`
+		Params               json.RawMessage `json:"params"`
+		Priority             string          `json:"priority"`
+		DeadlineAt           string          `json:"deadline_at"`
+		ProjectKey           string          `json:"project_key"`
+		GitBranch            string          `json:"git_branch"`
+		Model                string          `json:"model"`
+		ArtifactIDs          []string        `json:"artifact_ids"`
+		IdempotencyKey       string          `json:"idempotency_key"`
+		ParentTaskID         string          `json:"parent_task_id"`
+		NotifyOnComplete     *bool           `json:"notify_on_complete"`
+		OriginConversationID string          `json:"origin_conversation_id"`
+		To                   string          `json:"to"`
 	}
 	if err := json.Unmarshal(req.Params.Arguments, &in); err != nil {
 		return toolErr("invalid arguments: " + err.Error())
@@ -51,11 +53,15 @@ func (s *Server) toolCreateTask(ctx context.Context, req *sdkmcp.CallToolRequest
 	in.Model = strings.TrimSpace(in.Model)
 	in.ParentTaskID = strings.TrimSpace(in.ParentTaskID)
 	in.IdempotencyKey = strings.TrimSpace(in.IdempotencyKey)
+	in.OriginConversationID = strings.TrimSpace(in.OriginConversationID)
 	if in.Prompt == "" || utf8.RuneCountInString(in.Prompt) > 32000 || len(in.Prompt) > 128000 {
 		return toolErr("prompt is required (max 32000 chars)")
 	}
-	if len(in.ArtifactIDs) > 20 || len(in.Params) > 16*1024 || len(in.Model) > 64 || len(in.IdempotencyKey) > 128 || len(in.GitBranch) > 120 || len(in.ParentTaskID) > 128 || len(in.ProjectKey) > 128 || len(in.DeadlineAt) > 64 {
+	if len(in.ArtifactIDs) > 20 || len(in.Params) > 16*1024 || len(in.Model) > 64 || len(in.IdempotencyKey) > 128 || len(in.GitBranch) > 120 || len(in.ParentTaskID) > 128 || len(in.ProjectKey) > 128 || len(in.DeadlineAt) > 64 || len(in.OriginConversationID) > 128 {
 		return toolErr("field limit exceeded")
+	}
+	if in.OriginConversationID != "" && !agy.IsSafeConvID(in.OriginConversationID) {
+		return toolErr("invalid origin_conversation_id format")
 	}
 	prio, okPrio := store.ParsePriority(in.Priority)
 	if !okPrio {
@@ -95,6 +101,29 @@ func (s *Server) toolCreateTask(ctx context.Context, req *sdkmcp.CallToolRequest
 	}
 
 	cfg := s.cfgNow()
+	notifyMode := ""
+	notifyModeSet := in.NotifyOnComplete != nil
+	if toRole == config.RoleMuse {
+		if in.NotifyOnComplete == nil {
+			notifyMode = store.NotifyModeAuto
+		} else if *in.NotifyOnComplete {
+			notifyMode = store.NotifyModeAlways
+		} else {
+			notifyMode = store.NotifyModeNever
+		}
+		if (notifyMode == store.NotifyModeAuto || notifyMode == store.NotifyModeAlways) && in.ProjectKey != "" && len(cfg.AllowedProjects) > 0 {
+			if _, ok := cfg.AllowedProjects[in.ProjectKey]; !ok {
+				return toolErr(fmt.Sprintf("project_key %q is not allowlisted", in.ProjectKey))
+			}
+		}
+	} else {
+		if in.NotifyOnComplete != nil && *in.NotifyOnComplete {
+			return toolErr("notify_on_complete is only supported for tasks targeting muse")
+		}
+		if in.OriginConversationID != "" {
+			return toolErr("origin_conversation_id is only supported for tasks targeting muse")
+		}
+	}
 	if toRole == config.RoleAntigravity {
 		if len(cfg.AllowedProjects) == 0 {
 			if !cfg.AllowUnscopedWorkspace {
@@ -127,21 +156,24 @@ func (s *Server) toolCreateTask(ctx context.Context, req *sdkmcp.CallToolRequest
 	}
 
 	t, dedup, err := s.store.CreateTask(store.CreateTaskInput{
-		ParentTaskID:   in.ParentTaskID,
-		IdempotencyKey: in.IdempotencyKey,
-		FromRole:       p.Role,
-		ToRole:         toRole,
-		Kind:           in.Kind,
-		Priority:       prio,
-		PrioritySet:    in.Priority != "",
-		DeadlineAt:     in.DeadlineAt,
-		Prompt:         in.Prompt,
-		Params:         in.Params,
-		ProjectKey:     in.ProjectKey,
-		GitBranch:      branch,
-		Model:          in.Model,
-		ArtifactIDs:    in.ArtifactIDs,
-		MaxHops:        cfg.MaxHops,
+		ParentTaskID:         in.ParentTaskID,
+		IdempotencyKey:       in.IdempotencyKey,
+		FromRole:             p.Role,
+		ToRole:               toRole,
+		Kind:                 in.Kind,
+		Priority:             prio,
+		PrioritySet:          in.Priority != "",
+		DeadlineAt:           in.DeadlineAt,
+		NotifyMode:           notifyMode,
+		NotifyModeSet:        notifyModeSet,
+		OriginConversationID: in.OriginConversationID,
+		Prompt:               in.Prompt,
+		Params:               in.Params,
+		ProjectKey:           in.ProjectKey,
+		GitBranch:            branch,
+		Model:                in.Model,
+		ArtifactIDs:          in.ArtifactIDs,
+		MaxHops:              cfg.MaxHops,
 	})
 	if err != nil {
 		s.store.LogAudit(p.Role, p.TokenID, ip, "create_task", "", "error", auth.Redact(err.Error()))
@@ -348,7 +380,7 @@ func (s *Server) toolCancelTask(ctx context.Context, req *sdkmcp.CallToolRequest
 	if p.Role != config.RoleAdmin && existing.FromRole != p.Role && existing.ToRole != p.Role {
 		return toolErr("task not found")
 	}
-	t, changed, err := s.store.CancelTaskWithChanged(existing.ID, strings.TrimSpace(in.Reason))
+	t, changed, err := s.store.CancelTaskByActor(existing.ID, p.Role, strings.TrimSpace(in.Reason))
 	if err != nil {
 		return toolErr(err.Error())
 	}

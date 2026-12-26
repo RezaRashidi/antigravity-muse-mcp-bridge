@@ -18,6 +18,16 @@ const (
 	PriorityNormal = 1
 	PriorityHigh   = 2
 	PriorityUrgent = 3
+
+	NotifyModeNever  = "never"
+	NotifyModeAuto   = "auto"
+	NotifyModeAlways = "always"
+
+	NotifyStatusPending = "pending"
+	NotifyStatusSending = "sending"
+	NotifyStatusSent    = "sent"
+	NotifyStatusSkipped = "skipped"
+	NotifyStatusFailed  = "failed"
 )
 
 // IsMediaKind reports whether kind normally produces media output files and requires artifact_ids on done unless no_artifact=true.
@@ -88,6 +98,9 @@ type Task struct {
 	Model                 string          `json:"model,omitempty"`
 	ArtifactIDs           []string        `json:"artifact_ids,omitempty"`
 	AgyConversationID     string          `json:"agy_conversation_id,omitempty"`
+	NotifyMode            string          `json:"notify_mode,omitempty"`
+	OriginConversationID  string          `json:"origin_conversation_id,omitempty"`
+	ResultFetchedAt       string          `json:"-"`
 	RequiresHumanApproval bool            `json:"requires_human_approval,omitempty"`
 	HumanApproved         *bool           `json:"human_approved,omitempty"`
 	Question              string          `json:"question,omitempty"`
@@ -194,33 +207,55 @@ type TopicItem struct {
 
 // MetricsSnapshot summarizes queue, delivery, error, and storage health for admin /metrics.
 type MetricsSnapshot struct {
-	TasksByStatus     map[string]int64 `json:"tasks_by_status"`
-	TotalTasks        int64            `json:"total_tasks"`
-	AvgDeliverySec    float64          `json:"avg_delivery_sec"`
-	ArtifactCount     int64            `json:"artifact_count"`
-	ArtifactDiskBytes int64            `json:"artifact_disk_bytes"`
-	ActiveUploads     int64            `json:"active_uploads"`
-	AuditDrops        int64            `json:"audit_drops"`
+	TasksByStatus        map[string]int64 `json:"tasks_by_status"`
+	TotalTasks           int64            `json:"total_tasks"`
+	AvgDeliverySec       float64          `json:"avg_delivery_sec"`
+	ArtifactCount        int64            `json:"artifact_count"`
+	ArtifactDiskBytes    int64            `json:"artifact_disk_bytes"`
+	ActiveUploads        int64            `json:"active_uploads"`
+	AuditDrops           int64            `json:"audit_drops"`
+	PendingNotifications int64            `json:"pending_notifications"`
+	FailedNotifications  int64            `json:"failed_notifications"`
+}
+
+// TaskNotification tracks a durable transactional-outbox completion notification for Antigravity.
+type TaskNotification struct {
+	ID             int64  `json:"id"`
+	TaskID         string `json:"task_id"`
+	RunGen         int    `json:"run_gen"`
+	Event          string `json:"event"`
+	TargetRole     string `json:"target_role"`
+	Status         string `json:"status"`
+	Attempts       int    `json:"attempts"`
+	NextAttemptAt  int64  `json:"next_attempt_at"`
+	LeaseExpiresAt int64  `json:"lease_expires_at"`
+	NotifiedConvID string `json:"notified_conv_id,omitempty"`
+	LastError      string `json:"last_error,omitempty"`
+	CreatedAt      string `json:"created_at"`
+	UpdatedAt      string `json:"updated_at"`
 }
 
 // CreateTaskInput holds validated fields for creating a new task.
 type CreateTaskInput struct {
-	ParentTaskID   string
-	IdempotencyKey string
-	FromRole       string
-	ToRole         string
-	Kind           string
-	Priority       int
-	PrioritySet    bool
-	DeadlineAt     string
-	Prompt         string
-	Params         json.RawMessage
-	ProjectKey     string
-	GitBranch      string
-	Model          string
-	ArtifactIDs    []string
-	MaxHops        int
-	MaxQueued      int
+	ParentTaskID         string
+	IdempotencyKey       string
+	FromRole             string
+	ToRole               string
+	Kind                 string
+	Priority             int
+	PrioritySet          bool
+	DeadlineAt           string
+	NotifyMode           string
+	NotifyModeSet        bool
+	OriginConversationID string
+	Prompt               string
+	Params               json.RawMessage
+	ProjectKey           string
+	GitBranch            string
+	Model                string
+	ArtifactIDs          []string
+	MaxHops              int
+	MaxQueued            int
 }
 
 func nowRFC3339() string {

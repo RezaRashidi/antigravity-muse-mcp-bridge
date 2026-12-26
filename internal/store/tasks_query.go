@@ -355,5 +355,7 @@ func (s *Store) MetricsSnapshot() (*MetricsSnapshot, error) {
 	}
 	_ = s.rdb.QueryRow(`SELECT COUNT(*), COALESCE(SUM(size_bytes), 0) FROM artifacts`).Scan(&snap.ArtifactCount, &snap.ArtifactDiskBytes)
 	_ = s.rdb.QueryRow(`SELECT COUNT(*) FROM uploads`).Scan(&snap.ActiveUploads)
+	_ = s.rdb.QueryRow(`SELECT COUNT(*) FROM task_notifications WHERE status IN (?, ?)`, NotifyStatusPending, NotifyStatusSending).Scan(&snap.PendingNotifications)
+	_ = s.rdb.QueryRow(`SELECT COUNT(*) FROM task_notifications WHERE status=?`, NotifyStatusFailed).Scan(&snap.FailedNotifications)
 	return snap, nil
 }
