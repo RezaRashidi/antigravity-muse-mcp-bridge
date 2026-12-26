@@ -324,7 +324,7 @@ func TestTaskLifecycleLongPollConcurrencyAndHumanGate(t *testing.T) {
 
 	_, okDeliver := h.callMCP(t, h.museToken, "", "", map[string]any{
 		"jsonrpc": "2.0", "id": 16, "method": "tools/call",
-		"params": map[string]any{"name": "deliver_result", "arguments": map[string]any{"task_id": taskID, "status": "done", "summary": "rendered mp4"}},
+		"params": map[string]any{"name": "deliver_result", "arguments": map[string]any{"task_id": taskID, "status": "done", "summary": "rendered mp4", "no_artifact": true}},
 	})
 	if _, errFlag := decodeToolResult(t, okDeliver); errFlag {
 		t.Fatalf("muse deliver_result failed: %v", okDeliver)
@@ -618,7 +618,7 @@ func TestWaitTaskResultInstantWakeup(t *testing.T) {
 		"jsonrpc": "2.0", "id": 42, "method": "tools/call",
 		"params": map[string]any{
 			"name":      "deliver_result",
-			"arguments": map[string]any{"task_id": taskID, "status": "done", "summary": "cat ready"},
+			"arguments": map[string]any{"task_id": taskID, "status": "done", "summary": "cat ready", "no_artifact": true},
 		},
 	})
 	if _, errFlag := decodeToolResult(t, dl); errFlag {
