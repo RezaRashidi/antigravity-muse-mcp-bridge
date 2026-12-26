@@ -1,7 +1,9 @@
 package store
 
 import (
+	"crypto/sha256"
 	"database/sql"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -13,8 +15,24 @@ import (
 
 func errorsNew(msg string) error { return errors.New(msg) }
 
-// CreateTask atomically inserts a new queued task with idempotency and hop_count loop protection.
+func computeIdempHash(in CreateTaskInput, paramsStr string) string {
+	h := sha256.New()
+	_, _ = h.Write([]byte(in.ToRole + "\x00" + in.Kind + "\x00" + in.ProjectKey + "\x00" + in.Prompt + "\x00" + paramsStr))
+	return hex.EncodeToString(h.Sum(nil))
+}
+
+// CreateTask atomically inserts a new queued task with payload-checked idempotency and hop_count loop protection.
 func (s *Store) CreateTask(in CreateTaskInput) (*Task, bool, error) {
+	paramsStr := "{}"
+	var paramsRaw json.RawMessage
+	if len(in.Params) > 0 && json.Valid(in.Params) {
+		paramsStr = string(in.Params)
+		if paramsStr != "{}" {
+			paramsRaw = json.RawMessage(paramsStr)
+		}
+	}
+	idempHash := computeIdempHash(in, paramsStr)
+
 	tx, err := s.wdb.Begin()
 	if err != nil {
 		return nil, false, err
@@ -22,9 +40,12 @@ func (s *Store) CreateTask(in CreateTaskInput) (*Task, bool, error) {
 	defer func() { _ = tx.Rollback() }()
 
 	if in.IdempotencyKey != "" {
-		var existingID string
-		err := tx.QueryRow(`SELECT id FROM tasks WHERE from_role=? AND idempotency_key=?`, in.FromRole, in.IdempotencyKey).Scan(&existingID)
+		var existingID, existingHash string
+		err := tx.QueryRow(`SELECT id, idemp_hash FROM tasks WHERE from_role=? AND idempotency_key=?`, in.FromRole, in.IdempotencyKey).Scan(&existingID, &existingHash)
 		if err == nil && existingID != "" {
+			if existingHash != "" && existingHash != idempHash {
+				return nil, false, ErrIdempotencyConflict
+			}
 			t, gErr := scanTask(tx.QueryRow(taskSelectSQL+` WHERE id=?`, existingID))
 			return t, true, gErr
 		}
@@ -62,24 +83,16 @@ func (s *Store) CreateTask(in CreateTaskInput) (*Task, bool, error) {
 		rootID = id
 	}
 	now := nowRFC3339()
-	paramsStr := "{}"
-	var paramsRaw json.RawMessage
-	if len(in.Params) > 0 && json.Valid(in.Params) {
-		paramsStr = string(in.Params)
-		if paramsStr != "{}" {
-			paramsRaw = json.RawMessage(paramsStr)
-		}
-	}
 	arts := nonNilSlice(in.ArtifactIDs)
 	artJSON, _ := json.Marshal(arts)
 
 	_, err = tx.Exec(`
 INSERT INTO tasks (
-	id, parent_task_id, root_task_id, hop_count, idempotency_key,
+	id, parent_task_id, root_task_id, hop_count, idempotency_key, idemp_hash,
 	from_role, to_role, kind, status, prompt, params_json,
 	project_key, git_branch, model, artifact_ids_json, created_at, updated_at
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		id, in.ParentTaskID, rootID, hopCount, in.IdempotencyKey,
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		id, in.ParentTaskID, rootID, hopCount, in.IdempotencyKey, idempHash,
 		in.FromRole, in.ToRole, in.Kind, StatusQueued, in.Prompt, paramsStr,
 		in.ProjectKey, in.GitBranch, in.Model, string(artJSON), now, now,
 	)
@@ -132,12 +145,12 @@ func (s *Store) GetTasksByIDs(ids []string) (map[string]*Task, error) {
 	if len(ids) == 0 {
 		return out, nil
 	}
-	placeholders := strings.Repeat("?,", len(ids))
-	placeholders = placeholders[:len(placeholders)-1]
+	placeholders := strings.TrimRight(strings.Repeat("?,", len(ids)), ",")
 	args := make([]any, len(ids))
 	for i, id := range ids {
 		args[i] = id
 	}
+	// #nosec G202 -- placeholder string contains only "?,..." tokens; values are bound parameters.
 	rows, err := s.rdb.Query(taskSelectSQL+` WHERE id IN (`+placeholders+`)`, args...)
 	if err != nil {
 		return nil, err
@@ -155,7 +168,15 @@ func (s *Store) GetTasksByIDs(ids []string) (map[string]*Task, error) {
 
 // ListTasks returns tasks matching optional filters ordered newest-first.
 func (s *Store) ListTasks(toRole, fromRole, status, kind string, limit int) ([]*Task, error) {
-	return s.listTasksInternal("", toRole, fromRole, status, kind, limit)
+	return s.listTasksInternal("", toRole, fromRole, status, kind, limit, false)
+}
+
+// ListRunningTasks returns running tasks ordered oldest-first so stuck tasks never hide behind newer ones.
+func (s *Store) ListRunningTasks(toRole string, limit int) ([]*Task, error) {
+	if limit <= 0 || limit > 500 {
+		limit = 500
+	}
+	return s.listTasksInternal("", toRole, "", StatusRunning, "", limit, true)
 }
 
 // ListTasksScoped enforces role isolation so non-admin callers only see tasks they sent or received.
@@ -171,13 +192,13 @@ func (s *Store) ListTasksScoped(actorRole, direction, status, kind string, limit
 			eitherRole = actorRole
 		}
 	}
-	return s.listTasksInternal(eitherRole, toRole, fromRole, status, kind, limit)
+	return s.listTasksInternal(eitherRole, toRole, fromRole, status, kind, limit, false)
 }
 
-func (s *Store) listTasksInternal(eitherRole, toRole, fromRole, status, kind string, limit int) ([]*Task, error) {
+func (s *Store) listTasksInternal(eitherRole, toRole, fromRole, status, kind string, limit int, oldestFirst bool) ([]*Task, error) {
 	if limit <= 0 {
 		limit = 25
-	} else if limit > 50 {
+	} else if !oldestFirst && limit > 50 {
 		limit = 50
 	}
 	var conds []string
@@ -206,7 +227,11 @@ func (s *Store) listTasksInternal(eitherRole, toRole, fromRole, status, kind str
 	if len(conds) > 0 {
 		q += " WHERE " + strings.Join(conds, " AND ")
 	}
-	q += " ORDER BY created_at DESC LIMIT ?"
+	if oldestFirst {
+		q += " ORDER BY created_at ASC LIMIT ?"
+	} else {
+		q += " ORDER BY created_at DESC LIMIT ?"
+	}
 	args = append(args, limit)
 	rows, err := s.rdb.Query(q, args...)
 	if err != nil {
@@ -277,21 +302,23 @@ func (s *Store) RequeueTask(taskID string) error {
 	return err
 }
 
-// ClaimNextQueuedTask atomically leases the oldest queued task for toRole without idle write churn.
+// ClaimNextQueuedTask atomically leases the oldest ready queued task for toRole.
 func (s *Store) ClaimNextQueuedTask(toRole, workerID string, leaseSec int) (*Task, error) {
 	return s.ClaimNextQueuedTaskExcluding(toRole, workerID, leaseSec, nil)
 }
 
-// ClaimNextQueuedTaskExcluding atomically leases the oldest queued task not in excludeIDs
-// so tasks in retry backoff never head-of-line block healthy queued tasks.
+// ClaimNextQueuedTaskExcluding atomically leases the oldest queued task whose next_dispatch_at has elapsed
+// and is not in excludeIDs (capped at 256) so backed-off tasks never head-of-line block healthy tasks.
 func (s *Store) ClaimNextQueuedTaskExcluding(toRole, workerID string, leaseSec int, excludeIDs []string) (*Task, error) {
 	if leaseSec <= 0 {
 		leaseSec = 180
 	}
-	nowUnix := time.Now().Unix()
+	nowTime := time.Now()
+	nowUnix := nowTime.Unix()
+	nowMilli := nowTime.UnixMilli()
 	var probe int
-	if err := s.rdb.QueryRow(`SELECT 1 FROM tasks WHERE to_role=? AND (status=? OR (status=? AND lease_expires_at > 0 AND lease_expires_at <= ?)) LIMIT 1`,
-		toRole, StatusQueued, StatusRunning, nowUnix).Scan(&probe); errors.Is(err, sql.ErrNoRows) {
+	if err := s.rdb.QueryRow(`SELECT 1 FROM tasks WHERE to_role=? AND ((status=? AND next_dispatch_at <= ?) OR (status=? AND lease_expires_at > 0 AND lease_expires_at <= ?)) LIMIT 1`,
+		toRole, StatusQueued, nowMilli, StatusRunning, nowUnix).Scan(&probe); errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}
 
@@ -302,15 +329,21 @@ func (s *Store) ClaimNextQueuedTaskExcluding(toRole, workerID string, leaseSec i
 	defer func() { _ = tx.Rollback() }()
 
 	now := nowRFC3339()
-	_, _ = tx.Exec(`UPDATE tasks SET status=?, claimed_by='', lease_expires_at=0, updated_at=? WHERE to_role=? AND status=? AND lease_expires_at > 0 AND lease_expires_at <= ?`,
-		StatusQueued, now, toRole, StatusRunning, nowUnix)
+	if _, err := tx.Exec(`UPDATE tasks SET status=?, claimed_by='', lease_expires_at=0, agy_conversation_id='', updated_at=? WHERE to_role=? AND status=? AND lease_expires_at > 0 AND lease_expires_at <= ?`,
+		StatusQueued, now, toRole, StatusRunning, nowUnix); err != nil {
+		return nil, err
+	}
 
-	query := `SELECT id FROM tasks WHERE to_role=? AND status=?`
-	args := []any{toRole, StatusQueued}
+	query := `SELECT id FROM tasks WHERE to_role=? AND status=? AND next_dispatch_at <= ?`
+	args := []any{toRole, StatusQueued, nowMilli}
 	if len(excludeIDs) > 0 {
-		ph := strings.TrimRight(strings.Repeat("?,", len(excludeIDs)), ",")
+		capped := excludeIDs
+		if len(capped) > 256 {
+			capped = capped[:256]
+		}
+		ph := strings.TrimRight(strings.Repeat("?,", len(capped)), ",")
 		query += ` AND id NOT IN (` + ph + `)`
-		for _, eid := range excludeIDs {
+		for _, eid := range capped {
 			args = append(args, eid)
 		}
 	}
@@ -325,7 +358,7 @@ func (s *Store) ClaimNextQueuedTaskExcluding(toRole, workerID string, leaseSec i
 	if err != nil {
 		return nil, err
 	}
-	exp := time.Now().Add(time.Duration(leaseSec) * time.Second).Unix()
+	exp := nowTime.Add(time.Duration(leaseSec) * time.Second).Unix()
 	res, err := tx.Exec(`UPDATE tasks SET status=?, claimed_by=?, lease_expires_at=?, started_at=?, updated_at=? WHERE id=? AND status=?`,
 		StatusRunning, workerID, exp, now, now, id, StatusQueued)
 	if err != nil {
@@ -334,10 +367,14 @@ func (s *Store) ClaimNextQueuedTaskExcluding(toRole, workerID string, leaseSec i
 	if aff, _ := res.RowsAffected(); aff == 0 {
 		return nil, nil
 	}
+	t, err := scanTask(tx.QueryRow(taskSelectSQL+` WHERE id=?`, id))
+	if err != nil {
+		return nil, err
+	}
 	if err := tx.Commit(); err != nil {
 		return nil, err
 	}
-	return s.GetTask(id)
+	return t, nil
 }
 
 // CountRunning returns how many tasks are currently running for toRole.

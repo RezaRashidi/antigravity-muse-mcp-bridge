@@ -104,4 +104,35 @@ func TestMIMEHardeningReaperConfinementAndScopedUploadSession(t *testing.T) {
 			t.Fatalf("expected 403 for cross-task %s %s, got %d", tc.method, tc.url, res2.StatusCode)
 		}
 	}
+
+	// 5. SaveFromDaemonFile must refuse brain/ paths when DaemonMediaDir is unset.
+	brainFile := filepath.Join(dir, "brain", "other-conv", "pic.png")
+	_ = os.MkdirAll(filepath.Dir(brainFile), 0o700)
+	_ = os.WriteFile(brainFile, []byte{0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n'}, 0o600)
+	cfg.AntigravityHome = dir
+	cfg.DaemonMediaDir = ""
+	if _, err := mgr.SaveFromDaemonFile(config.RoleMuse, brainFile, "pic.png", "image/png"); err == nil {
+		t.Fatal("SaveFromDaemonFile must refuse antigravity/brain paths")
+	}
+
+	// 6. earlyChunk0Allowed rejects tiny HTML/script trick chunk 0, while allowing plain text.
+	if earlyChunk0Allowed("text/plain", []byte("<script>alert(1)")) {
+		t.Fatal("earlyChunk0Allowed must reject HTML/script chunk 0")
+	}
+	if !earlyChunk0Allowed("text/plain", []byte("0123456789")) {
+		t.Fatal("earlyChunk0Allowed must allow normal short text chunk 0")
+	}
+
+	// 7. Hardlink (Nlink > 1) inside allowed directory must be rejected on Unix.
+	allowedDir := filepath.Join(dir, "uploads")
+	_ = os.MkdirAll(allowedDir, 0o700)
+	cfg.AllowedUploadDirs = []string{allowedDir}
+	orig := filepath.Join(dir, "orig.txt")
+	linked := filepath.Join(allowedDir, "linked.txt")
+	_ = os.WriteFile(orig, []byte("secret"), 0o600)
+	if err := os.Link(orig, linked); err == nil {
+		if _, err := mgr.SaveFromFile(config.RoleAdmin, "", linked, "linked.txt", "text/plain"); err == nil {
+			t.Fatal("SaveFromFile must reject hardlinked files (Nlink > 1)")
+		}
+	}
 }

@@ -60,6 +60,8 @@ type Task struct {
 	Question              string          `json:"question,omitempty"`
 	ClaimedBy             string          `json:"claimed_by,omitempty"`
 	LeaseExpiresAt        int64           `json:"lease_expires_at,omitempty"`
+	DispatchAttempts      int             `json:"-"`
+	NextDispatchAt        int64           `json:"-"`
 	StartedAt             string          `json:"started_at,omitempty"`
 	Summary               string          `json:"summary,omitempty"`
 	ResultArtifactIDs     []string        `json:"result_artifact_ids,omitempty"`
@@ -67,6 +69,26 @@ type Task struct {
 	ErrorMsg              string          `json:"error,omitempty"`
 	CreatedAt             string          `json:"created_at"`
 	UpdatedAt             string          `json:"updated_at"`
+}
+
+// TaskSummary is a compact list_tasks representation without multi-KB prompt/summary/metadata blobs.
+type TaskSummary struct {
+	ID                    string   `json:"task_id"`
+	ParentTaskID          string   `json:"parent_task_id,omitempty"`
+	FromRole              string   `json:"from"`
+	ToRole                string   `json:"to"`
+	Kind                  string   `json:"kind"`
+	Status                string   `json:"status"`
+	PromptPreview         string   `json:"prompt_preview,omitempty"`
+	SummaryPreview        string   `json:"summary_preview,omitempty"`
+	ProjectKey            string   `json:"project_key,omitempty"`
+	GitBranch             string   `json:"git_branch,omitempty"`
+	Model                 string   `json:"model,omitempty"`
+	RequiresHumanApproval bool     `json:"requires_human_approval,omitempty"`
+	ResultArtifactIDs     []string `json:"result_artifact_ids,omitempty"`
+	ErrorMsg              string   `json:"error,omitempty"`
+	CreatedAt             string   `json:"created_at"`
+	UpdatedAt             string   `json:"updated_at"`
 }
 
 // TaskMessage is a follow-up message or progress note attached to a task.

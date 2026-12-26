@@ -15,7 +15,8 @@ SELECT
 	id, parent_task_id, root_task_id, hop_count, idempotency_key,
 	from_role, to_role, kind, status, prompt, params_json,
 	project_key, git_branch, model, artifact_ids_json, agy_conversation_id,
-	requires_human_approval, human_approved, question, claimed_by, lease_expires_at, started_at,
+	requires_human_approval, human_approved, question, claimed_by, lease_expires_at,
+	dispatch_attempts, next_dispatch_at, started_at,
 	summary, result_artifact_ids_json, result_metadata_json, error_msg, created_at, updated_at
 FROM tasks`
 
@@ -32,7 +33,8 @@ func scanTask(sc rowScanner) (*Task, error) {
 		&t.ID, &t.ParentTaskID, &t.RootTaskID, &t.HopCount, &t.IdempotencyKey,
 		&t.FromRole, &t.ToRole, &t.Kind, &t.Status, &t.Prompt, &paramsStr,
 		&t.ProjectKey, &t.GitBranch, &t.Model, &artStr, &t.AgyConversationID,
-		&reqHuman, &humanApp, &t.Question, &t.ClaimedBy, &t.LeaseExpiresAt, &t.StartedAt,
+		&reqHuman, &humanApp, &t.Question, &t.ClaimedBy, &t.LeaseExpiresAt,
+		&t.DispatchAttempts, &t.NextDispatchAt, &t.StartedAt,
 		&t.Summary, &resArtStr, &resMetaStr, &t.ErrorMsg, &t.CreatedAt, &t.UpdatedAt,
 	); err != nil {
 		return nil, err
@@ -133,6 +135,7 @@ func (s *Store) GetArtifactsByIDs(ids []string) (map[string]*Artifact, error) {
 	for i, id := range ids {
 		args[i] = id
 	}
+	// #nosec G202 -- placeholder string contains only "?,..." tokens; values are bound parameters.
 	rows, err := s.rdb.Query(`SELECT id, owner_role, task_id, filename, mime_type, size_bytes, sha256, disk_path, created_at FROM artifacts WHERE id IN (`+placeholders+`)`, args...)
 	if err != nil {
 		return nil, err
@@ -205,6 +208,7 @@ func (s *Store) CheckArtifactsAccess(arts map[string]*Artifact, ids []string, ro
 		}
 		args = append(args, role, role)
 		ph := strings.TrimRight(strings.Repeat("?,", len(tids)), ",")
+		// #nosec G202 -- placeholder string contains only "?,..." tokens; values are bound parameters.
 		rows, err := s.rdb.Query(`SELECT id FROM tasks WHERE id IN (`+ph+`) AND (from_role=? OR to_role=?)`, args...)
 		if err != nil {
 			return err
@@ -232,6 +236,7 @@ func (s *Store) CheckArtifactsAccess(arts map[string]*Artifact, ids []string, ro
 		}
 		args = append(args, role, role)
 		ph := strings.TrimRight(strings.Repeat("?,", len(remaining)), ",")
+		// #nosec G202 -- placeholder string contains only "?,..." tokens; values are bound parameters.
 		rows, err := s.rdb.Query(`SELECT DISTINCT ta.artifact_id FROM task_artifacts ta JOIN tasks t ON ta.task_id=t.id WHERE ta.artifact_id IN (`+ph+`) AND (t.from_role=? OR t.to_role=?)`, args...)
 		if err != nil {
 			return err
@@ -304,6 +309,19 @@ func (s *Store) TotalStorageBytes() (int64, error) {
 	var total int64
 	err := s.rdb.QueryRow(`SELECT COALESCE((SELECT SUM(size_bytes) FROM artifacts), 0) + COALESCE((SELECT SUM(total_size) FROM uploads), 0)`).Scan(&total)
 	return total, err
+}
+
+// ReservedUploadBytes returns unreceived bytes reserved by active upload sessions.
+func (s *Store) ReservedUploadBytes() (int64, error) {
+	var total int64
+	err := s.rdb.QueryRow(`SELECT COALESCE(SUM(MAX(0, total_size - received_bytes)), 0) FROM uploads`).Scan(&total)
+	return total, err
+}
+
+// UpdateUploadTempPath updates an upload session's tracked file path (e.g., when rollback rename fails).
+func (s *Store) UpdateUploadTempPath(id, tempPath string) error {
+	_, err := s.wdb.Exec(`UPDATE uploads SET temp_path=?, updated_at=? WHERE id=?`, tempPath, nowRFC3339(), id)
+	return err
 }
 
 // TrackedPaths returns active disk_path and temp_path sets for orphan file reaping.

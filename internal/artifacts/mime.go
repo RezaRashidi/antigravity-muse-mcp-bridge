@@ -3,6 +3,8 @@ package artifacts
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
+	"io"
 	"net/http"
 	"path/filepath"
 	"regexp"
@@ -35,6 +37,7 @@ var allowedMIMEs = map[string]string{
 	"application/pdf":  ".pdf",
 	"text/plain":       ".txt",
 	"text/markdown":    ".md",
+	"text/csv":         ".csv",
 	"application/json": ".json",
 }
 
@@ -47,7 +50,7 @@ var allowedLocalExts = map[string]bool{
 
 var (
 	reDangerousMarkup = regexp.MustCompile(`(?i)<\s*(?:!doctype\s+html|html|head|body|script|svg|iframe|object|embed|math|style|img|link|meta|form|details|video|audio|marquee|base|template|frameset|input|textarea)\b`)
-	reDangerousScript = regexp.MustCompile(`(?i)(?:(?:java|vb)script\s*:|data\s*:\s*text/html|\bon(?:load|error|click|mouseover|focus|focusin|toggle|start|canplay|animationstart|pointerover)\s*=)`)
+	reDangerousScript = regexp.MustCompile(`(?i)(?:(?:java|vb)script\s*:|data\s*:\s*text/html|\bon(?:load|error|click|auxclick|contextmenu|mouseover|focus|focusin|toggle|start|canplay|animationstart|animationend|transitionend|pointerover|pointerenter|beforeinput|copy|paste|drag|drop|wheel|scroll)\s*=)`)
 )
 
 func isAllowedUploadExt(path string) bool {
@@ -83,11 +86,43 @@ func normalizeAllowedMIME(raw string, sniff []byte) (string, string, bool) {
 	return base, ext, true
 }
 
+// earlyChunk0Allowed rejects obviously malicious or mismatched chunk-0 uploads even when < 64 KiB.
+func earlyChunk0Allowed(mimeType string, sniff []byte) bool {
+	if len(sniff) == 0 {
+		return true
+	}
+	base := strings.ToLower(strings.TrimSpace(strings.Split(mimeType, ";")[0]))
+	if base == "text/plain" || base == "text/markdown" || base == "text/csv" || base == "application/json" {
+		if bytes.IndexByte(sniff, 0) >= 0 || reDangerousMarkup.Match(sniff) || reDangerousScript.Match(sniff) {
+			return false
+		}
+		if base == "application/json" {
+			trimmed := bytes.TrimSpace(sniff)
+			if len(trimmed) > 0 {
+				switch trimmed[0] {
+				case '{', '[', '"', '-', 't', 'f', 'n', '0', '1', '2', '3', '4', '5', '6', '7', '8', '9':
+				default:
+					return false
+				}
+			}
+		}
+		return true
+	}
+	if len(sniff) >= 512 {
+		return matchesDetectedAndSafe(base, sniff)
+	}
+	det := detectMIME(sniff)
+	if det == "text/html" || strings.Contains(det, "image/svg") || strings.Contains(det, "javascript") ||
+		strings.Contains(det, "executable") || det == "application/x-elf" || det == "application/x-mach-binary" {
+		return false
+	}
+	return true
+}
+
 func isValidADTS(b []byte) bool {
 	if len(b) < 7 || b[0] != 0xFF || (b[1]&0xF6) != 0xF0 {
 		return false
 	}
-	// Reject reserved sampling frequency index (0x0F) and implausible frame length (<7 bytes).
 	sfIdx := (b[2] >> 2) & 0x0F
 	if sfIdx == 0x0F {
 		return false
@@ -99,7 +134,7 @@ func isValidADTS(b []byte) bool {
 func matchesDetectedAndSafe(want string, b []byte) bool {
 	detected := detectMIME(b)
 	switch want {
-	case "text/plain", "text/markdown", "application/json":
+	case "text/plain", "text/markdown", "text/csv", "application/json":
 		return isSafeTextPayload(want, detected, b)
 	case "audio/wav", "audio/x-wav":
 		return detected == "audio/wav" || detected == "audio/x-wav"
@@ -127,7 +162,6 @@ func isValidUTF8Window(b []byte) bool {
 	if utf8.Valid(b) {
 		return true
 	}
-	// Allow up to 3 trailing bytes split mid-rune only when the sniff buffer is full.
 	if len(b) == sniffWindow {
 		for trim := 1; trim <= 3 && trim < len(b); trim++ {
 			if utf8.Valid(b[:len(b)-trim]) {
@@ -138,12 +172,22 @@ func isValidUTF8Window(b []byte) bool {
 	return false
 }
 
+func isValidJSONPrefix(trimmed []byte) bool {
+	dec := json.NewDecoder(bytes.NewReader(trimmed))
+	for {
+		_, err := dec.Token()
+		if err == nil {
+			continue
+		}
+		return errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) || strings.Contains(err.Error(), "unexpected EOF")
+	}
+}
+
 func isSafeTextPayload(mimeType, detected string, b []byte) bool {
 	if bytes.IndexByte(b, 0) >= 0 || !isValidUTF8Window(b) {
 		return false
 	}
-	// Reject any binary/archive/executable/SVG/HTML/JS detection from mimetype or net/http.
-	httpDet := strings.ToLower(http.DetectContentType(b))
+	httpDet := strings.ToLower(strings.TrimSpace(strings.Split(http.DetectContentType(b), ";")[0]))
 	for _, d := range []string{detected, httpDet} {
 		if strings.Contains(d, "text/html") || strings.Contains(d, "image/svg") ||
 			strings.Contains(d, "javascript") || strings.Contains(d, "application/xml") ||
@@ -162,14 +206,15 @@ func isSafeTextPayload(mimeType, detected string, b []byte) bool {
 		if len(trimmed) == 0 {
 			return false
 		}
-		if len(b) < sniffWindow && !json.Valid(trimmed) {
-			return false
+		if len(b) < sniffWindow {
+			return json.Valid(trimmed)
 		}
 		switch trimmed[0] {
 		case '{', '[', '"', '-', 't', 'f', 'n', '0', '1', '2', '3', '4', '5', '6', '7', '8', '9':
 		default:
 			return false
 		}
+		return isValidJSONPrefix(trimmed)
 	}
 	return true
 }

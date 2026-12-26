@@ -1,9 +1,7 @@
 package artifacts
 
 import (
-	"crypto/hmac"
 	"crypto/sha256"
-	"crypto/subtle"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -17,21 +15,14 @@ import (
 	"time"
 
 	"agy-muse-mcp/internal/auth"
-	"agy-muse-mcp/internal/config"
 	"agy-muse-mcp/internal/store"
 )
 
-// SignedURL generates an HMAC-SHA256 expiring download URL without exposing Bearer tokens.
+// SignedURL generates an HKDF domain-separated HMAC-SHA256 expiring download URL without exposing Bearer tokens.
 func (m *Manager) SignedURL(id string, exp time.Time) string {
 	expUnix := strconv.FormatInt(exp.Unix(), 10)
-	sig := m.signArtifact(id, expUnix)
-	return fmt.Sprintf("%s/artifacts/%s?exp=%s&sig=%s", m.cfg.PublicURL, id, expUnix, sig)
-}
-
-func (m *Manager) signArtifact(id, expUnix string) string {
-	mac := hmac.New(sha256.New, []byte(m.cfg.SigningSecret))
-	_, _ = mac.Write([]byte("artifact:" + id + ":" + expUnix))
-	return hex.EncodeToString(mac.Sum(nil))
+	sig := m.guard.SignDomain(auth.DomainArtifact, "artifact:"+id+":"+expUnix, 0)
+	return fmt.Sprintf("%s/artifacts/%s?exp=%s&sig=%s", m.cfgNow().PublicURL, id, expUnix, sig)
 }
 
 func (m *Manager) verifySig(id, expUnix, gotSig string) bool {
@@ -39,9 +30,7 @@ func (m *Manager) verifySig(id, expUnix, gotSig string) bool {
 	if err != nil || time.Now().Unix() > ts {
 		return false
 	}
-	want := []byte(m.signArtifact(id, expUnix))
-	got := []byte(strings.ToLower(strings.TrimSpace(gotSig)))
-	return len(want) == len(got) && subtle.ConstantTimeCompare(want, got) == 1
+	return m.guard.VerifyDomain(auth.DomainArtifact, "artifact:"+id+":"+expUnix, gotSig, 0)
 }
 
 func (m *Manager) handleArtifactsRoot(w http.ResponseWriter, r *http.Request) {
@@ -71,30 +60,47 @@ func (m *Manager) handleArtifactsRoot(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusRequestEntityTooLarge, map[string]any{"error": "file exceeds 32 MiB single upload limit; use /artifacts/uploads for chunked upload"})
 		return
 	}
-	if err := m.checkFreeDisk(1); err != nil {
+
+	// Pre-validate query/header task_id before any disk write so scoped tokens fail fast.
+	preTaskID := strings.TrimSpace(r.URL.Query().Get("task_id"))
+	if preTaskID == "" {
+		preTaskID = strings.TrimSpace(r.Header.Get("X-Task-Id"))
+	}
+	if preTaskID != "" {
+		if p.ScopedTaskID != "" && preTaskID != p.ScopedTaskID {
+			writeJSON(w, http.StatusForbidden, map[string]any{"error": "forbidden task_id for task-scoped token"})
+			return
+		}
+		if err := m.ValidateTaskForRole(preTaskID, p.Role); err != nil {
+			writeJSON(w, http.StatusForbidden, map[string]any{"error": err.Error()})
+			return
+		}
+	}
+
+	expectedBytes := int64(maxSingleUploadBytes)
+	if r.ContentLength > 0 && r.ContentLength < expectedBytes {
+		expectedBytes = r.ContentLength
+	}
+	if err := m.checkFreeDisk(expectedBytes); err != nil {
 		writeJSON(w, http.StatusInsufficientStorage, map[string]any{"error": err.Error()})
 		return
 	}
-	// Query remaining disk quota once so streaming reads stop at remainingQuota even for chunked requests
-	// without false-rejecting valid files due to multipart framing overhead.
+	cfg := m.cfgNow()
 	remainingQuota := int64(-1)
-	if m.cfg.MaxArtifactDiskBytes > 0 {
+	if cfg.MaxArtifactDiskBytes > 0 {
 		used, qErr := m.store.TotalStorageBytes()
 		if qErr != nil {
 			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "storage quota check failed"})
 			return
 		}
-		remainingQuota = m.cfg.MaxArtifactDiskBytes - used
+		remainingQuota = cfg.MaxArtifactDiskBytes - used
 		if remainingQuota <= 0 {
-			writeJSON(w, http.StatusInsufficientStorage, map[string]any{"error": fmt.Sprintf("%s (%d/%d bytes)", store.ErrQuotaExceeded, used, m.cfg.MaxArtifactDiskBytes)})
+			writeJSON(w, http.StatusInsufficientStorage, map[string]any{"error": fmt.Sprintf("%s (%d/%d bytes)", store.ErrQuotaExceeded, used, cfg.MaxArtifactDiskBytes)})
 			return
 		}
 	}
 
-	// Allow slow uploads up to 5m without being killed by http.Server.ReadTimeout (130s).
 	rc := http.NewResponseController(w)
-	_ = rc.SetReadDeadline(time.Now().Add(5 * time.Minute))
-
 	r.Body = http.MaxBytesReader(w, r.Body, maxSingleUploadBytes+multipartOverheadBytes)
 	mr, err := r.MultipartReader()
 	if err != nil {
@@ -103,6 +109,8 @@ func (m *Manager) handleArtifactsRoot(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var reqMIME, taskID, filename, partMIME, tmpPath, actualSHA string
+	taskID = preTaskID
+	taskValidated := preTaskID != ""
 	var sniffBuf []byte
 	var written int64
 	hasFile := false
@@ -136,16 +144,31 @@ func (m *Manager) handleArtifactsRoot(w http.ResponseWriter, r *http.Request) {
 			b, _ := io.ReadAll(io.LimitReader(part, 128))
 			taskID = strings.TrimSpace(string(b))
 			_ = part.Close()
+			if p.ScopedTaskID != "" && taskID != p.ScopedTaskID {
+				writeJSON(w, http.StatusForbidden, map[string]any{"error": "forbidden task_id for task-scoped token"})
+				return
+			}
+			if err := m.ValidateTaskForRole(taskID, p.Role); err != nil {
+				writeJSON(w, http.StatusForbidden, map[string]any{"error": err.Error()})
+				return
+			}
+			taskValidated = true
 		case "file":
 			if hasFile {
 				_ = part.Close()
 				continue
 			}
+			// Require task-scoped tokens to supply task_id via query, header, or earlier multipart field before streaming to disk.
+			if p.ScopedTaskID != "" && !taskValidated {
+				_ = part.Close()
+				writeJSON(w, http.StatusBadRequest, map[string]any{"error": "task_id must precede file part (or be passed as query/X-Task-Id) for task-scoped tokens"})
+				return
+			}
 			hasFile = true
 			filename = part.FileName()
 			partMIME = part.Header.Get("Content-Type")
-			tmpPath = filepath.Join(m.cfg.ArtifactDir, "tmp", "single_"+config.RandomHex(10)+".part")
-			dst, oErr := os.OpenFile(tmpPath, os.O_CREATE|os.O_WRONLY|os.O_EXCL, 0o600)
+			tmpPath = filepath.Join(cfg.ArtifactDir, "tmp", "single_"+config.RandomHex(10)+".part")
+			dst, oErr := os.OpenFile(tmpPath, os.O_CREATE|os.O_WRONLY|os.O_EXCL, 0o600) // #nosec G304 -- internal generated path
 			if oErr != nil {
 				_ = part.Close()
 				writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "failed to create temp file"})
@@ -157,7 +180,8 @@ func (m *Manager) handleArtifactsRoot(w http.ResponseWriter, r *http.Request) {
 			}
 			h := sha256.New()
 			sniff := &limitedCollector{max: sniffWindow}
-			n, cErr := io.Copy(io.MultiWriter(dst, h, sniff), io.LimitReader(part, streamCap+1))
+			dr := newDeadlineReader(part, rc, maxUploadWallDuration)
+			n, cErr := io.Copy(io.MultiWriter(dst, h, sniff), io.LimitReader(dr, streamCap+1))
 			closeErr := dst.Close()
 			_ = part.Close()
 			if cErr != nil || closeErr != nil {
@@ -193,9 +217,11 @@ func (m *Manager) handleArtifactsRoot(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusForbidden, map[string]any{"error": "forbidden task_id for task-scoped token"})
 		return
 	}
-	if err := m.ValidateTaskForRole(taskID, p.Role); err != nil {
-		writeJSON(w, http.StatusForbidden, map[string]any{"error": err.Error()})
-		return
+	if !taskValidated {
+		if err := m.ValidateTaskForRole(taskID, p.Role); err != nil {
+			writeJSON(w, http.StatusForbidden, map[string]any{"error": err.Error()})
+			return
+		}
 	}
 	if reqMIME == "" {
 		reqMIME = partMIME
@@ -205,9 +231,13 @@ func (m *Manager) handleArtifactsRoot(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "disallowed mime type"})
 		return
 	}
+	if err := m.checkFreeDisk(0); err != nil {
+		writeJSON(w, http.StatusInsufficientStorage, map[string]any{"error": err.Error()})
+		return
+	}
 
 	id := "art_" + config.RandomHex(10)
-	finalPath := filepath.Join(m.cfg.ArtifactDir, "files", id+ext)
+	finalPath := filepath.Join(cfg.ArtifactDir, "files", id+ext)
 	if err := os.Rename(tmpPath, finalPath); err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "failed to finalize artifact"})
 		return
@@ -232,8 +262,9 @@ func (m *Manager) handleArtifactsRoot(w http.ResponseWriter, r *http.Request) {
 		SHA256:    actualSHA,
 		DiskPath:  finalPath,
 	}
-	if err := m.store.SaveArtifactAtomic(art, m.cfg.MaxArtifactDiskBytes, ""); err != nil {
+	if err := m.store.SaveArtifactAtomic(art, cfg.MaxArtifactDiskBytes, ""); err != nil {
 		_ = os.Remove(finalPath)
+		_ = syncDir(filepath.Dir(finalPath))
 		if errors.Is(err, store.ErrQuotaExceeded) {
 			writeJSON(w, http.StatusInsufficientStorage, map[string]any{"error": err.Error()})
 			return
@@ -263,6 +294,10 @@ func (l *limitedCollector) Write(p []byte) (int, error) {
 }
 
 func (m *Manager) handleArtifactDownload(w http.ResponseWriter, r *http.Request) {
+	if !m.guard.CheckHost(r) || !m.guard.CheckOrigin(r) {
+		writeJSON(w, http.StatusForbidden, map[string]any{"error": "forbidden origin"})
+		return
+	}
 	if r.Method != http.MethodGet && r.Method != http.MethodHead {
 		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"error": "GET required"})
 		return
@@ -296,12 +331,18 @@ func (m *Manager) handleArtifactDownload(w http.ResponseWriter, r *http.Request)
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "internal storage error"})
 		return
 	}
+	if sigOK && art.TaskID != "" {
+		if t, tErr := m.store.GetTask(art.TaskID); tErr == nil && t.Status == store.StatusCanceled {
+			writeJSON(w, http.StatusForbidden, map[string]any{"error": "artifact URL revoked for canceled task"})
+			return
+		}
+	}
 	if !sigOK && (!m.store.CanRoleAccessArtifact(art, principal.Role) || (principal.ScopedTaskID != "" && art.TaskID != principal.ScopedTaskID)) {
 		writeJSON(w, http.StatusForbidden, map[string]any{"error": "forbidden"})
 		return
 	}
 
-	filesRoot, err := os.OpenRoot(filepath.Join(m.cfg.ArtifactDir, "files"))
+	filesRoot, err := os.OpenRoot(filepath.Join(m.cfgNow().ArtifactDir, "files"))
 	if err != nil {
 		http.NotFound(w, r)
 		return
@@ -320,20 +361,19 @@ func (m *Manager) handleArtifactDownload(w http.ResponseWriter, r *http.Request)
 		http.NotFound(w, r)
 		return
 	}
-	// Extend write deadline so large 500 MiB downloads are not killed by http.Server.WriteTimeout.
-	rc := http.NewResponseController(w)
-	_ = rc.SetWriteDeadline(time.Now().Add(30 * time.Minute))
 
+	dw := newDeadlineWriter(w, maxDownloadWallTimeout)
 	ct := art.MimeType
 	if strings.HasPrefix(ct, "text/") && !strings.Contains(ct, "charset=") {
 		ct += "; charset=utf-8"
 	}
-	w.Header().Set("Content-Type", ct)
-	w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename=%q`, art.Filename))
-	w.Header().Set("X-Content-Type-Options", "nosniff")
-	w.Header().Set("Content-Security-Policy", "default-src 'none'; sandbox")
-	w.Header().Set("Cross-Origin-Resource-Policy", "same-origin")
-	w.Header().Set("Cache-Control", "private, no-store")
+	dw.Header().Set("Content-Type", ct)
+	dw.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename=%q`, art.Filename))
+	dw.Header().Set("X-Content-Type-Options", "nosniff")
+	dw.Header().Set("Content-Security-Policy", "default-src 'none'; sandbox")
+	dw.Header().Set("Cross-Origin-Resource-Policy", "same-origin")
+	dw.Header().Set("Referrer-Policy", "no-referrer")
+	dw.Header().Set("Cache-Control", "private, no-store")
 	if r.Method == http.MethodGet {
 		if sigOK {
 			m.store.LogAudit("signed_url", "", ip, "artifact_download_signed", art.TaskID, "ok", art.ID)
@@ -341,7 +381,7 @@ func (m *Manager) handleArtifactDownload(w http.ResponseWriter, r *http.Request)
 			m.store.LogAudit(principal.Role, principal.TokenID, ip, "artifact_download", art.TaskID, "ok", art.ID)
 		}
 	}
-	http.ServeContent(w, r, art.Filename, st.ModTime(), f)
+	http.ServeContent(dw, r, art.Filename, st.ModTime(), f)
 }
 
 func writeJSON(w http.ResponseWriter, code int, v any) {

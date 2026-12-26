@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"time"
 
@@ -12,7 +13,7 @@ import (
 )
 
 func (m *Manager) removeManagedFile(sub, path string) error {
-	baseDir := filepath.Clean(filepath.Join(m.cfg.ArtifactDir, sub))
+	baseDir := filepath.Clean(filepath.Join(m.cfgNow().ArtifactDir, sub))
 	cleanPath := filepath.Clean(path)
 	rel, err := filepath.Rel(baseDir, cleanPath)
 	if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(os.PathSeparator)) {
@@ -22,7 +23,7 @@ func (m *Manager) removeManagedFile(sub, path string) error {
 }
 
 // RunReaper periodically deletes expired artifacts, stale uploads, orphaned files,
-// expired revoked sessions, old audit/task entries, and enforces the total disk cap.
+// expired revoked sessions, old audit/task entries, enforces disk caps, and checkpoints WAL.
 func (m *Manager) RunReaper(ctx context.Context) {
 	t := time.NewTicker(30 * time.Minute)
 	defer t.Stop()
@@ -39,13 +40,17 @@ func (m *Manager) RunReaper(ctx context.Context) {
 
 // ReapOnce runs one cleanup pass.
 func (m *Manager) ReapOnce() {
+	cfg := m.cfgNow()
 	if stale, err := m.store.ListStaleUploads(time.Now().Add(-6 * time.Hour)); err == nil {
 		for _, u := range stale {
 			unlock := m.lockUpload(u.ID)
-			// Re-verify still stale under the per-upload lock.
 			if cur, gErr := m.store.GetUpload(u.ID); gErr == nil {
 				if ut, pErr := time.Parse(time.RFC3339, cur.UpdatedAt); pErr == nil && time.Since(ut) >= 6*time.Hour {
-					if rErr := m.removeManagedFile("tmp", cur.TempPath); rErr == nil || errors.Is(rErr, os.ErrNotExist) {
+					rErr := m.removeManagedFile("tmp", cur.TempPath)
+					if errors.Is(rErr, os.ErrPermission) {
+						rErr = m.removeManagedFile("files", cur.TempPath)
+					}
+					if rErr == nil || errors.Is(rErr, os.ErrNotExist) {
 						_ = m.store.DeleteUpload(cur.ID)
 					}
 				}
@@ -55,7 +60,7 @@ func (m *Manager) ReapOnce() {
 	}
 	arts, err := m.store.ListArtifactsOldestFirst()
 	if err == nil {
-		cutoff := time.Now().UTC().AddDate(0, 0, -m.cfg.ArtifactRetentionDays)
+		cutoff := time.Now().UTC().AddDate(0, 0, -cfg.ArtifactRetentionDays)
 		var totalBytes int64
 		var kept []store.Artifact
 		var deleteIDs []string
@@ -70,13 +75,26 @@ func (m *Manager) ReapOnce() {
 			totalBytes += a.SizeBytes
 			kept = append(kept, a)
 		}
+		var availBytes uint64
+		haveAvail := false
+		if cfg.MinFreeDiskBytes > 0 && runtime.GOOS != "windows" {
+			if av, aErr := availableDiskBytes(cfg.ArtifactDir); aErr == nil && av > 0 {
+				availBytes = av
+				haveAvail = true
+			}
+		}
 		for _, a := range kept {
-			if totalBytes <= m.cfg.MaxArtifactDiskBytes {
+			overCap := cfg.MaxArtifactDiskBytes > 0 && totalBytes > cfg.MaxArtifactDiskBytes
+			lowDisk := haveAvail && availBytes < uint64(cfg.MinFreeDiskBytes)
+			if !overCap && !lowDisk {
 				break
 			}
 			if rErr := m.removeManagedFile("files", a.DiskPath); rErr == nil || errors.Is(rErr, os.ErrNotExist) {
 				deleteIDs = append(deleteIDs, a.ID)
 				totalBytes -= a.SizeBytes
+				if haveAvail && a.SizeBytes > 0 {
+					availBytes += uint64(a.SizeBytes)
+				}
 			}
 		}
 		_ = m.store.DeleteArtifactsByIDs(deleteIDs)
@@ -86,7 +104,7 @@ func (m *Manager) ReapOnce() {
 	if tracked, err := m.store.TrackedPaths(); err == nil {
 		orphanCutoff := time.Now().Add(-1 * time.Hour)
 		for _, sub := range []string{"files", "tmp"} {
-			dir := filepath.Join(m.cfg.ArtifactDir, sub)
+			dir := filepath.Join(cfg.ArtifactDir, sub)
 			entries, rErr := os.ReadDir(dir)
 			if rErr != nil {
 				continue
@@ -103,13 +121,13 @@ func (m *Manager) ReapOnce() {
 				if iErr != nil || !info.ModTime().Before(orphanCutoff) {
 					continue
 				}
-				// Re-verify live DB state before unlinking so a just-finalized upload is never lost.
 				if stillTracked, tErr := m.store.IsPathTracked(full); tErr == nil && !stillTracked {
-					_ = os.Remove(full)
+					_ = m.removeManagedFile(sub, full)
 				}
 			}
 		}
 	}
 
-	m.store.PruneOldRecords(90, m.cfg.TaskRetentionDays)
+	m.store.PruneOldRecords(90, cfg.TaskRetentionDays)
+	m.store.Checkpoint()
 }

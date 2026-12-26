@@ -19,6 +19,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"agy-muse-mcp/internal/artifacts"
@@ -30,6 +31,7 @@ import (
 const (
 	maxDispatchRetries       = 3
 	defaultDispatchRetryBase = 5 * time.Second
+	maxCancelRetries         = 5
 )
 
 var errPermanentDispatch = errors.New("permanent dispatch error")
@@ -44,7 +46,8 @@ func (e *lsStatusError) Error() string {
 	return fmt.Sprintf("LS %s HTTP %d: %s", e.path, e.status, e.body)
 }
 
-type dispatchRetryState struct {
+type cancelRetryEntry struct {
+	convID   string
 	attempts int
 	nextAt   time.Time
 }
@@ -62,60 +65,80 @@ type asyncScanCache struct {
 	hasWork bool
 }
 
-// Bridge manages Antigravity task dispatch, concurrency cap, watchdog, and direct media calls.
+// Bridge manages Antigravity task dispatch, concurrency cap, watchdog, cancel retries, and direct media calls.
 type Bridge struct {
-	cfg      *config.Config
+	cfgPtr   atomic.Pointer[config.Config]
 	store    *store.Store
 	art      *artifacts.Manager
 	guard    *auth.Guard
 	lsClient *http.Client
+	lsErr    error
 	dmClient *http.Client
 	dmErr    error
 	imgSem   chan struct{}
 
-	discoverMu      sync.Mutex
-	mu              sync.Mutex
-	idleSeen        map[string]time.Time
-	asyncCache      map[string]asyncScanCache
-	dispatchRetries map[string]dispatchRetryState
-	retryBaseDelay  time.Duration
-	cachedLS        LSEndpoint
-	cachedLSAt      time.Time
+	discoverMu     sync.Mutex
+	mu             sync.Mutex
+	idleSeen       map[string]time.Time
+	asyncCache     map[string]asyncScanCache
+	pendingCancels map[string]cancelRetryEntry
+	retryBaseDelay time.Duration
+	cachedLS       LSEndpoint
+	cachedLSAt     time.Time
+
+	dispatchWG sync.WaitGroup
 }
 
 func noRedirect(_ *http.Request, _ []*http.Request) error {
 	return http.ErrUseLastResponse
 }
 
+func loadTLSBundle(path string, label string) (*x509.CertPool, error) {
+	pem, err := os.ReadFile(path) // #nosec G304 -- explicit operator-configured CA bundle
+	if err != nil {
+		log.Printf("[agy-bridge] warning: unable to read %s %s: %v", label, path, err)
+		return nil, fmt.Errorf("%s unavailable", label)
+	}
+	pool := x509.NewCertPool()
+	if !pool.AppendCertsFromPEM(pem) {
+		log.Printf("[agy-bridge] warning: invalid PEM in %s %s", label, path)
+		return nil, fmt.Errorf("invalid %s", label)
+	}
+	return pool, nil
+}
+
 // NewBridge initializes the local Antigravity bridge reusing the shared auth.Guard.
 func NewBridge(cfg *config.Config, st *store.Store, art *artifacts.Manager, guard *auth.Guard) *Bridge {
+	lsTLS := &tls.Config{MinVersion: tls.VersionTLS12, InsecureSkipVerify: true} // #nosec G402 -- loopback-only unless language_server_ca_file is configured
+	var lsErr error
+	if caPath := strings.TrimSpace(cfg.LanguageServerCAFile); caPath != "" {
+		pool, err := loadTLSBundle(caPath, "language_server_ca_file")
+		if err != nil {
+			lsErr = err
+			lsTLS.InsecureSkipVerify = false
+		} else {
+			lsTLS.RootCAs = pool
+			lsTLS.InsecureSkipVerify = false
+		}
+	}
 	lsClient := &http.Client{
 		Timeout:       20 * time.Second,
 		CheckRedirect: noRedirect,
 		Transport: &http.Transport{
 			MaxIdleConnsPerHost: 8,
 			IdleConnTimeout:     60 * time.Second,
-			TLSClientConfig: &tls.Config{
-				MinVersion:         tls.VersionTLS12,
-				InsecureSkipVerify: true, // #nosec G402 -- strictly enforced loopback-only in callLS()
-			},
+			TLSClientConfig:     lsTLS,
 		},
 	}
+
 	dmTLS := &tls.Config{MinVersion: tls.VersionTLS12}
 	var dmErr error
-	if strings.TrimSpace(cfg.DaemonCAFile) != "" {
-		pem, err := os.ReadFile(cfg.DaemonCAFile)
+	if caPath := strings.TrimSpace(cfg.DaemonCAFile); caPath != "" {
+		pool, err := loadTLSBundle(caPath, "daemon_ca_file")
 		if err != nil {
-			dmErr = fmt.Errorf("daemon CA bundle unavailable")
-			log.Printf("[agy-bridge] warning: unable to read daemon_ca_file %s: %v", cfg.DaemonCAFile, err)
+			dmErr = err
 		} else {
-			pool := x509.NewCertPool()
-			if pool.AppendCertsFromPEM(pem) {
-				dmTLS.RootCAs = pool
-			} else {
-				dmErr = fmt.Errorf("invalid daemon CA bundle")
-				log.Printf("[agy-bridge] warning: invalid PEM in daemon_ca_file %s", cfg.DaemonCAFile)
-			}
+			dmTLS.RootCAs = pool
 		}
 	}
 	dmClient := &http.Client{
@@ -130,19 +153,32 @@ func NewBridge(cfg *config.Config, st *store.Store, art *artifacts.Manager, guar
 	if guard == nil {
 		guard = auth.NewGuard(cfg)
 	}
-	return &Bridge{
-		cfg:             cfg,
-		store:           st,
-		art:             art,
-		guard:           guard,
-		lsClient:        lsClient,
-		dmClient:        dmClient,
-		dmErr:           dmErr,
-		imgSem:          make(chan struct{}, 2),
-		idleSeen:        map[string]time.Time{},
-		asyncCache:      map[string]asyncScanCache{},
-		dispatchRetries: map[string]dispatchRetryState{},
-		retryBaseDelay:  defaultDispatchRetryBase,
+	b := &Bridge{
+		store:          st,
+		art:            art,
+		guard:          guard,
+		lsClient:       lsClient,
+		lsErr:          lsErr,
+		dmClient:       dmClient,
+		dmErr:          dmErr,
+		imgSem:         make(chan struct{}, 2),
+		idleSeen:       map[string]time.Time{},
+		asyncCache:     map[string]asyncScanCache{},
+		pendingCancels: map[string]cancelRetryEntry{},
+		retryBaseDelay: defaultDispatchRetryBase,
+	}
+	b.cfgPtr.Store(cfg)
+	return b
+}
+
+func (b *Bridge) cfgNow() *config.Config {
+	return b.cfgPtr.Load()
+}
+
+// UpdateConfig atomically swaps the live runtime configuration snapshot.
+func (b *Bridge) UpdateConfig(cfg *config.Config) {
+	if cfg != nil {
+		b.cfgPtr.Store(cfg)
 	}
 }
 
@@ -154,7 +190,7 @@ func (b *Bridge) invalidateLS() {
 }
 
 // DiscoverLS finds the latest active hub_*.json written by Antigravity language_server,
-// serializing discovery via discoverMu to avoid concurrent probe storms.
+// serializing discovery via discoverMu and enforcing O_NOFOLLOW + UID ownership on Unix.
 func (b *Bridge) DiscoverLS(ctx context.Context) (LSEndpoint, error) {
 	b.mu.Lock()
 	if b.cachedLS.BaseURL != "" && time.Since(b.cachedLSAt) < 60*time.Second {
@@ -175,7 +211,7 @@ func (b *Bridge) DiscoverLS(ctx context.Context) (LSEndpoint, error) {
 	}
 	b.mu.Unlock()
 
-	dir := filepath.Join(b.cfg.AntigravityHome, "daemon")
+	dir := filepath.Join(b.cfgNow().AntigravityHome, "daemon")
 	entries, err := os.ReadDir(dir)
 	if err != nil {
 		return LSEndpoint{}, fmt.Errorf("read daemon dir %s: %w", dir, err)
@@ -198,7 +234,7 @@ func (b *Bridge) DiscoverLS(ctx context.Context) (LSEndpoint, error) {
 		cands = cands[:5]
 	}
 	for _, c := range cands {
-		raw, rErr := readFileLimited(c.path, 64*1024)
+		raw, rErr := readHubFileSafe(c.path, 64*1024)
 		if rErr != nil {
 			continue
 		}
@@ -210,7 +246,6 @@ func (b *Bridge) DiscoverLS(ctx context.Context) (LSEndpoint, error) {
 		if json.Unmarshal(raw, &doc) != nil || doc.CSRFToken == "" {
 			continue
 		}
-		// Prefer HTTPS over plaintext HTTP when both are advertised.
 		for _, pair := range []struct {
 			scheme string
 			port   int
@@ -229,19 +264,6 @@ func (b *Bridge) DiscoverLS(ctx context.Context) (LSEndpoint, error) {
 		}
 	}
 	return LSEndpoint{}, fmt.Errorf("no reachable Antigravity language_server found in %s", dir)
-}
-
-func readFileLimited(path string, maxBytes int64) ([]byte, error) {
-	f, err := os.Open(path)
-	if err != nil {
-		return nil, err
-	}
-	defer f.Close()
-	st, err := f.Stat()
-	if err != nil || !st.Mode().IsRegular() {
-		return nil, fmt.Errorf("not a regular file")
-	}
-	return io.ReadAll(io.LimitReader(f, maxBytes))
 }
 
 func (b *Bridge) pingLS(ctx context.Context, ep LSEndpoint) bool {
@@ -263,6 +285,9 @@ func isLoopbackURL(raw string) bool {
 func (b *Bridge) callLS(ctx context.Context, ep LSEndpoint, path string, body any) ([]byte, error) {
 	if !isLoopbackURL(ep.BaseURL) {
 		return nil, fmt.Errorf("refusing non-loopback language_server URL")
+	}
+	if strings.HasPrefix(strings.ToLower(ep.BaseURL), "https://") && b.lsErr != nil {
+		return nil, b.lsErr
 	}
 	raw, err := json.Marshal(body)
 	if err != nil {
@@ -296,166 +321,4 @@ func (b *Bridge) callLS(ctx context.Context, ep LSEndpoint, path string, body an
 		return out, &lsStatusError{path: path, status: resp.StatusCode, body: strings.TrimSpace(string(out))}
 	}
 	return out, nil
-}
-
-// RunScheduler dispatches queued Antigravity tasks (up to MaxConcurrentAgy) and watches active runs.
-func (b *Bridge) RunScheduler(ctx context.Context) {
-	tick := time.NewTicker(5 * time.Second)
-	defer tick.Stop()
-	wakeCh, unsub := b.store.Subscribe(config.RoleAntigravity)
-	defer unsub()
-	var lastWatch time.Time
-	for {
-		b.drainQueued(ctx)
-		if time.Since(lastWatch) >= 5*time.Second {
-			b.watchRunning(ctx)
-			lastWatch = time.Now()
-		}
-		select {
-		case <-ctx.Done():
-			return
-		case <-wakeCh:
-		case <-tick.C:
-		}
-	}
-}
-
-func (b *Bridge) drainQueued(ctx context.Context) {
-	// Reclaim expired leases first and cancel any stale conversations to avoid duplicates.
-	if staleConvs, _, err := b.store.RequeueExpiredLeasesWithConvs(config.RoleAntigravity); err == nil {
-		for _, cid := range staleConvs {
-			cCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
-			_ = b.CancelConversation(cCtx, cid)
-			cancel()
-		}
-	}
-	for {
-		running, err := b.store.CountRunning(config.RoleAntigravity)
-		if err != nil || running >= b.cfg.MaxConcurrentAgy {
-			return
-		}
-		now := time.Now()
-		var backoffIDs []string
-		b.mu.Lock()
-		for id, rs := range b.dispatchRetries {
-			if !rs.nextAt.IsZero() && now.Before(rs.nextAt) {
-				backoffIDs = append(backoffIDs, id)
-			}
-		}
-		b.mu.Unlock()
-		t, err := b.store.ClaimNextQueuedTaskExcluding(config.RoleAntigravity, "agy-bridge", b.cfg.TaskTimeoutMin*60+60, backoffIDs)
-		if err != nil || t == nil {
-			return
-		}
-		if err := b.dispatchTask(ctx, t); err != nil {
-			log.Printf("[agy-bridge] dispatch %s failed: %s", t.ID, auth.Redact(err.Error()))
-			if !errors.Is(err, errPermanentDispatch) {
-				b.mu.Lock()
-				attempts := b.dispatchRetries[t.ID].attempts + 1
-				baseDelay := b.retryBaseDelay
-				if baseDelay <= 0 {
-					baseDelay = defaultDispatchRetryBase
-				}
-				b.dispatchRetries[t.ID] = dispatchRetryState{
-					attempts: attempts,
-					nextAt:   time.Now().Add(time.Duration(attempts) * baseDelay),
-				}
-				b.mu.Unlock()
-				if attempts < maxDispatchRetries {
-					_ = b.store.RequeueTask(t.ID)
-					continue
-				}
-			}
-			b.mu.Lock()
-			delete(b.dispatchRetries, t.ID)
-			b.mu.Unlock()
-			publicErr := "Antigravity dispatch failed: local worker unavailable"
-			if errors.Is(err, errPermanentDispatch) {
-				publicErr = "Antigravity dispatch rejected: project or model policy violation"
-			}
-			_, _ = b.store.DeliverResult(t.ID, config.RoleAdmin, store.StatusFailed, publicErr, nil, "", nil)
-			continue
-		}
-		b.mu.Lock()
-		delete(b.dispatchRetries, t.ID)
-		b.mu.Unlock()
-	}
-}
-
-func (b *Bridge) dispatchTask(ctx context.Context, t *store.Task) error {
-	projKey := t.ProjectKey
-	if projKey == "" {
-		projKey = b.cfg.DefaultProjectKey
-	}
-	var target config.ProjectTarget
-	if len(b.cfg.AllowedProjects) == 0 {
-		if !b.cfg.AllowUnscopedWorkspace {
-			return fmt.Errorf("%w: no allowed_projects configured", errPermanentDispatch)
-		}
-	} else {
-		var ok bool
-		target, ok = b.cfg.AllowedProjects[projKey]
-		if !ok {
-			return fmt.Errorf("%w: project_key %q is not allowlisted", errPermanentDispatch, projKey)
-		}
-	}
-
-	model, err := ValidateModel(t.Model, b.cfg.AllowedModels)
-	if err != nil {
-		return fmt.Errorf("%w: %v", errPermanentDispatch, err)
-	}
-
-	ep, err := b.DiscoverLS(ctx)
-	if err != nil {
-		return err
-	}
-	// If resuming a task that already had a conversation, archive the superseded one cleanly.
-	if t.AgyConversationID != "" {
-		_ = b.ArchiveConversation(ctx, t.AgyConversationID)
-	}
-
-	promptText := b.buildSafePrompt(t)
-	payload := map[string]any{
-		"title":  fmt.Sprintf("[Muse:%s] %s", t.Kind, shortTitle(t.Prompt)),
-		"model":  model,
-		"tags":   []string{"muse-bridge", "task-" + t.ID},
-		"prompt": []map[string]string{{"text": promptText}},
-	}
-	if target.ProjectID != "" {
-		payload["projectId"] = target.ProjectID
-		if target.EnvironmentID != "" {
-			payload["environmentId"] = target.EnvironmentID
-		}
-	}
-	out, err := b.callLS(ctx, ep, "/product.v1.ConversationService/CreateConversation", payload)
-	var lsErr *lsStatusError
-	if err != nil && errors.As(err, &lsErr) &&
-		lsErr.status != http.StatusUnauthorized && lsErr.status != http.StatusForbidden &&
-		model != fallbackAgyModel && isModelAllowed(fallbackAgyModel, b.cfg.AllowedModels) {
-		log.Printf("[agy-bridge] CreateConversation model=%s failed (%s); retrying with %s", model, auth.Redact(err.Error()), fallbackAgyModel)
-		payload["model"] = fallbackAgyModel
-		out, err = b.callLS(ctx, ep, "/product.v1.ConversationService/CreateConversation", payload)
-	}
-	if err != nil {
-		return err
-	}
-	var resp struct {
-		Conversation struct {
-			ID string `json:"id"`
-		} `json:"conversation"`
-	}
-	if err := json.Unmarshal(out, &resp); err != nil || resp.Conversation.ID == "" {
-		return fmt.Errorf("unexpected CreateConversation response")
-	}
-	updated, err := b.store.SetAgyConversationIfRunning(t.ID, resp.Conversation.ID)
-	if err != nil {
-		_ = b.CancelConversation(ctx, resp.Conversation.ID)
-		return err
-	}
-	if !updated {
-		// Task was canceled or finalized while CreateConversation was in flight.
-		_ = b.CancelConversation(ctx, resp.Conversation.ID)
-		return nil
-	}
-	return nil
 }

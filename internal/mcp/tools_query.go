@@ -6,6 +6,7 @@ import (
 	"errors"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	sdkmcp "github.com/modelcontextprotocol/go-sdk/mcp"
 
@@ -245,21 +246,60 @@ func (s *Server) toolWaitTaskResult(ctx context.Context, req *sdkmcp.CallToolReq
 	}
 }
 
+func previewRunes(s string, limit int) string {
+	if limit <= 0 || utf8.RuneCountInString(s) <= limit {
+		return s
+	}
+	n := 0
+	for i := range s {
+		if n == limit {
+			return s[:i] + "..."
+		}
+		n++
+	}
+	return s
+}
+
 func (s *Server) toolListTasks(ctx context.Context, req *sdkmcp.CallToolRequest) (*sdkmcp.CallToolResult, error) {
 	p := metaFromCtx(ctx).p
 	if p.ScopedTaskID != "" {
 		return toolErr("task-scoped token cannot list tasks")
 	}
 	var in struct {
-		Direction string `json:"direction"`
-		Status    string `json:"status"`
-		Kind      string `json:"kind"`
-		Limit     int    `json:"limit"`
+		Direction     string `json:"direction"`
+		Status        string `json:"status"`
+		Kind          string `json:"kind"`
+		Limit         int    `json:"limit"`
+		IncludePrompt bool   `json:"include_prompt"`
 	}
 	_ = json.Unmarshal(req.Params.Arguments, &in)
 	tasks, err := s.store.ListTasksScoped(p.Role, in.Direction, strings.TrimSpace(in.Status), strings.TrimSpace(in.Kind), in.Limit)
 	if err != nil {
 		return toolErr(err.Error())
 	}
-	return toolOK(map[string]any{"tasks": tasks, "count": len(tasks)})
+	if in.IncludePrompt {
+		return toolOK(map[string]any{"tasks": tasks, "count": len(tasks)})
+	}
+	summaries := make([]store.TaskSummary, 0, len(tasks))
+	for _, t := range tasks {
+		summaries = append(summaries, store.TaskSummary{
+			ID:                    t.ID,
+			ParentTaskID:          t.ParentTaskID,
+			FromRole:              t.FromRole,
+			ToRole:                t.ToRole,
+			Kind:                  t.Kind,
+			Status:                t.Status,
+			PromptPreview:         previewRunes(t.Prompt, 200),
+			SummaryPreview:        previewRunes(t.Summary, 200),
+			ProjectKey:            t.ProjectKey,
+			GitBranch:             t.GitBranch,
+			Model:                 t.Model,
+			RequiresHumanApproval: t.RequiresHumanApproval,
+			ResultArtifactIDs:     t.ResultArtifactIDs,
+			ErrorMsg:              t.ErrorMsg,
+			CreatedAt:             t.CreatedAt,
+			UpdatedAt:             t.UpdatedAt,
+		})
+	}
+	return toolOK(map[string]any{"tasks": summaries, "count": len(summaries)})
 }

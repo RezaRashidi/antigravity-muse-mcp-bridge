@@ -13,8 +13,11 @@ import (
 )
 
 const (
-	idleFallbackNormal = 30 * time.Second
-	idleFallbackAsync  = 180 * time.Second
+	idleFallbackNormal    = 30 * time.Second
+	idleFallbackAsync     = 180 * time.Second
+	maxBrainScanEntries   = 500
+	maxBrainScanSubdirs   = 20
+	maxRunningWatchLimit  = 500
 )
 
 func (b *Bridge) hasRunningChildConversation(ctx context.Context, ep LSEndpoint, parentID string) bool {
@@ -46,7 +49,7 @@ func (b *Bridge) hasRunningChildConversation(ctx context.Context, ep LSEndpoint,
 }
 
 func (b *Bridge) latestBrainActivity(convID string) time.Time {
-	dir := filepath.Join(b.cfg.AntigravityHome, "brain", convID)
+	dir := filepath.Join(b.cfgNow().AntigravityHome, "brain", convID)
 	var latest time.Time
 	bump := func(p string) {
 		if info, err := os.Stat(p); err == nil && info.ModTime().After(latest) {
@@ -56,16 +59,22 @@ func (b *Bridge) latestBrainActivity(convID string) time.Time {
 	bump(dir)
 	bump(filepath.Join(dir, ".system_generated", "logs", "transcript.jsonl"))
 	if entries, err := os.ReadDir(dir); err == nil {
-		for _, e := range entries {
+		subdirsScanned := 0
+		for i, e := range entries {
+			if i >= maxBrainScanEntries {
+				break
+			}
 			if info, iErr := e.Info(); iErr == nil && info.ModTime().After(latest) {
 				latest = info.ModTime()
 			}
-			// Also scan depth-2 subdirectories (e.g. scratch/) since nested writes do not bump parent mtime.
-			// Skip .system_generated because transcript.jsonl inside it is already checked explicitly above.
-			if e.IsDir() && e.Name() != ".system_generated" {
+			if e.IsDir() && e.Name() != ".system_generated" && subdirsScanned < maxBrainScanSubdirs {
+				subdirsScanned++
 				sub := filepath.Join(dir, e.Name())
 				if subEntries, sErr := os.ReadDir(sub); sErr == nil {
-					for _, se := range subEntries {
+					for j, se := range subEntries {
+						if j >= maxBrainScanEntries {
+							break
+						}
 						if info, iErr := se.Info(); iErr == nil && info.ModTime().After(latest) {
 							latest = info.ModTime()
 						}
@@ -89,14 +98,15 @@ func taskStartTime(t *store.Task) time.Time {
 }
 
 func (b *Bridge) taskTimedOut(t *store.Task, now time.Time) bool {
+	cfg := b.cfgNow()
 	started := taskStartTime(t)
 	if started.IsZero() {
 		return false
 	}
-	baseDur := time.Duration(b.cfg.TaskTimeoutMin) * time.Minute
-	maxTotalMin := b.cfg.MaxTaskTotalMin
-	if maxTotalMin < b.cfg.TaskTimeoutMin {
-		maxTotalMin = b.cfg.TaskTimeoutMin
+	baseDur := time.Duration(cfg.TaskTimeoutMin) * time.Minute
+	maxTotalMin := cfg.MaxTaskTotalMin
+	if maxTotalMin < cfg.TaskTimeoutMin {
+		maxTotalMin = cfg.TaskTimeoutMin
 	}
 	hardDeadline := started.Add(time.Duration(maxTotalMin) * time.Minute)
 	deadline := started.Add(baseDur)
@@ -113,8 +123,7 @@ func (b *Bridge) taskTimedOut(t *store.Task, now time.Time) bool {
 }
 
 func (b *Bridge) watchRunning(ctx context.Context) {
-	limit := max(20, b.cfg.MaxConcurrentAgy*2)
-	tasks, err := b.store.ListTasks(config.RoleAntigravity, "", store.StatusRunning, "", limit)
+	tasks, err := b.store.ListRunningTasks(config.RoleAntigravity, maxRunningWatchLimit)
 	if err != nil {
 		return
 	}
@@ -126,8 +135,6 @@ func (b *Bridge) watchRunning(ctx context.Context) {
 			activeConvs[t.AgyConversationID] = true
 		}
 	}
-	// Prune idleSeen, asyncCache, and stale dispatchRetries to prevent memory leaks.
-	pruneBefore := time.Now().Add(-15 * time.Minute)
 	b.mu.Lock()
 	for id := range b.idleSeen {
 		if !activeIDs[id] {
@@ -139,28 +146,27 @@ func (b *Bridge) watchRunning(ctx context.Context) {
 			delete(b.asyncCache, cid)
 		}
 	}
-	for id, rs := range b.dispatchRetries {
-		if rs.nextAt.Before(pruneBefore) {
-			delete(b.dispatchRetries, id)
-		}
-	}
 	b.mu.Unlock()
 
 	if len(tasks) == 0 {
 		return
 	}
 
-	// Enforce timeouts even if language_server is down or unreachable.
 	now := time.Now()
 	var live []*store.Task
 	for _, t := range tasks {
 		if b.taskTimedOut(t, now) {
 			if t.AgyConversationID != "" {
 				cCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
-				_ = b.CancelConversation(cCtx, t.AgyConversationID)
+				if err := b.CancelConversation(cCtx, t.AgyConversationID); err != nil {
+					b.EnqueueCancel(t.AgyConversationID)
+				}
 				cancel()
 			}
 			_, _ = b.store.DeliverResult(t.ID, config.RoleAdmin, store.StatusFailed, "task timed out in Antigravity", nil, "", nil)
+			if b.guard != nil {
+				b.guard.InvalidateTaskCache(t.ID)
+			}
 			b.mu.Lock()
 			delete(b.idleSeen, t.ID)
 			b.mu.Unlock()
@@ -176,6 +182,7 @@ func (b *Bridge) watchRunning(ctx context.Context) {
 	if err != nil {
 		return
 	}
+	cfg := b.cfgNow()
 	for _, t := range live {
 		if t.AgyConversationID == "" {
 			continue
@@ -225,7 +232,10 @@ func (b *Bridge) watchRunning(ctx context.Context) {
 			fallback = "Antigravity conversation finished without explicit deliver_result."
 		}
 		_, _ = b.store.DeliverResult(t.ID, config.RoleAdmin, store.StatusDone, fallback, nil, "", nil)
-		if b.cfg.AutoArchiveDone {
+		if b.guard != nil {
+			b.guard.InvalidateTaskCache(t.ID)
+		}
+		if cfg.AutoArchiveDone {
 			aCtx, aCancel := context.WithTimeout(ctx, 5*time.Second)
 			_ = b.ArchiveConversation(aCtx, t.AgyConversationID)
 			aCancel()

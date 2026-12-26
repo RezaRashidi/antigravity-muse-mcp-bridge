@@ -16,7 +16,7 @@ const (
 )
 
 var (
-	reExternalTag = regexp.MustCompile(`(?i)</?\s*(?:external_task|operator_notes|user_request|rule)\b`)
+	reExternalTag = regexp.MustCompile(`(?i)</?\s*(?:external_task|operator_notes|user_request|system_message|system|identity|developer|instructions|user_information|tool_call|additional_metadata|rule)\b`)
 	reSafeBranch  = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._/-]{0,119}$`)
 	reSafeModel   = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]{0,63}$`)
 )
@@ -49,8 +49,9 @@ func (b *Bridge) buildSafePrompt(t *store.Task) string {
 	if t.HumanApproved != nil && *t.HumanApproved {
 		sb.WriteString("OPERATOR APPROVAL STATUS: Human operator explicitly APPROVED resuming this task via local CLI.\n\n")
 	}
-	if b.cfg.RequireEphemeralTaskTokens && b.guard != nil {
-		ttl := time.Duration(max(b.cfg.MaxTaskTotalMin, 30)) * time.Minute
+	cfg := b.cfgNow()
+	if cfg.RequireEphemeralTaskTokens && b.guard != nil {
+		ttl := time.Duration(max(cfg.MaxTaskTotalMin, 30)) * time.Minute
 		if tok := b.guard.MintTaskToken(t.ID, ttl); tok != "" {
 			sb.WriteString("EPHEMERAL TASK TOKEN (scoped strictly to " + t.ID + ", expires in " + ttl.String() + "): " + tok + "\n\n")
 		}

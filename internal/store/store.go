@@ -4,10 +4,12 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"log"
 	"net/url"
 	"os"
 	"path/filepath"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	_ "github.com/ncruces/go-sqlite3/driver"
@@ -20,6 +22,7 @@ var (
 	ErrInvalidTransition   = errorsNew("invalid task status transition")
 	ErrQuotaExceeded       = errorsNew("artifact disk quota exceeded")
 	ErrTooManyUploads      = errorsNew("too many concurrent active upload sessions")
+	ErrIdempotencyConflict = errorsNew("idempotency_key reused with different task payload")
 )
 
 type auditEvent struct {
@@ -34,18 +37,20 @@ type auditEvent struct {
 }
 
 // Store wraps SQLite state (separate immediate-write and WAL read pools), cached revocations,
-// bounded async audit writer, and wake channels.
+// batched async audit writer, and wake channels.
 type Store struct {
-	wdb         *sql.DB
-	rdb         *sql.DB
-	wakeMu      sync.Mutex
-	waiters     map[string]map[chan struct{}]struct{}
-	revokedMu   sync.RWMutex
-	revoked     map[string]int64
-	auditMu     sync.RWMutex
-	auditClosed bool
-	auditCh     chan auditEvent
-	auditWG     sync.WaitGroup
+	wdb          *sql.DB
+	rdb          *sql.DB
+	wakeMu       sync.Mutex
+	waiters      map[string]map[chan struct{}]struct{}
+	revokedMu    sync.RWMutex
+	revoked      map[string]int64
+	auditMu      sync.RWMutex
+	auditClosed  bool
+	auditCh      chan auditEvent
+	auditDrops   atomic.Int64
+	lastDropLog  atomic.Int64
+	auditWG      sync.WaitGroup
 }
 
 // Open initializes the SQLite database in WAL mode with schema migrations, 0600 permissions, and read/write pools.
@@ -54,7 +59,7 @@ func Open(dbPath string) (*Store, error) {
 		return nil, fmt.Errorf("mkdir db dir: %w", err)
 	}
 	// Pre-create DB file with 0600 to prevent a creation-time world-readable window.
-	if f, err := os.OpenFile(dbPath, os.O_CREATE|os.O_RDWR, 0o600); err == nil {
+	if f, err := os.OpenFile(dbPath, os.O_CREATE|os.O_RDWR, 0o600); err == nil { // #nosec G304 -- configured DB path
 		_ = f.Close()
 	}
 
@@ -74,13 +79,14 @@ func Open(dbPath string) (*Store, error) {
 		_ = wdb.Close()
 		return nil, err
 	}
-	rDSN := baseURI + "?_pragma=busy_timeout(5000)&_pragma=query_only(ON)&_pragma=temp_store(MEMORY)&_pragma=cache_size(-8000)"
+	// Limit read pool to 2 connections to bound ncruces/go-sqlite3 WASM linear memory heaps.
+	rDSN := baseURI + "?_pragma=busy_timeout(5000)&_pragma=query_only(ON)&_pragma=temp_store(MEMORY)&_pragma=cache_size(-4000)"
 	rdb, err := sql.Open("sqlite3", rDSN)
 	if err != nil {
 		_ = wdb.Close()
 		return nil, fmt.Errorf("open sqlite read pool: %w", err)
 	}
-	rdb.SetMaxOpenConns(4)
+	rdb.SetMaxOpenConns(2)
 	_ = os.Chmod(dbPath, 0o600)
 	_ = os.Chmod(dbPath+"-wal", 0o600)
 	_ = os.Chmod(dbPath+"-shm", 0o600)
@@ -101,11 +107,64 @@ func Open(dbPath string) (*Store, error) {
 	return st, nil
 }
 
+func (s *Store) flushAuditBatch(batch []auditEvent) {
+	if len(batch) == 0 {
+		return
+	}
+	tx, err := s.wdb.Begin()
+	if err != nil {
+		return
+	}
+	stmt, err := tx.Prepare(`INSERT INTO audit_log (actor_role, actor_id, remote_ip, action, task_id, status, detail, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`)
+	if err != nil {
+		_ = tx.Rollback()
+		return
+	}
+	for _, ev := range batch {
+		_, _ = stmt.Exec(ev.actorRole, ev.actorID, ev.remoteIP, ev.action, ev.taskID, ev.status, ev.detail, ev.createdAt)
+	}
+	_ = stmt.Close()
+	_ = tx.Commit()
+}
+
 func (s *Store) runAuditWriter() {
 	defer s.auditWG.Done()
-	for ev := range s.auditCh {
-		_, _ = s.wdb.Exec(`INSERT INTO audit_log (actor_role, actor_id, remote_ip, action, task_id, status, detail, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-			ev.actorRole, ev.actorID, ev.remoteIP, ev.action, ev.taskID, ev.status, ev.detail, ev.createdAt)
+	const maxBatch = 50
+	batch := make([]auditEvent, 0, maxBatch)
+	tick := time.NewTicker(500 * time.Millisecond)
+	defer tick.Stop()
+	for {
+		select {
+		case ev, ok := <-s.auditCh:
+			if !ok {
+				s.flushAuditBatch(batch)
+				return
+			}
+			batch = append(batch, ev)
+			if len(batch) >= maxBatch {
+				s.flushAuditBatch(batch)
+				batch = batch[:0]
+			}
+		case <-tick.C:
+			if len(batch) > 0 {
+				s.flushAuditBatch(batch)
+				batch = batch[:0]
+			}
+		}
+	}
+}
+
+// AuditDrops returns the number of audit events dropped due to a saturated async queue.
+func (s *Store) AuditDrops() int64 {
+	return s.auditDrops.Load()
+}
+
+func (s *Store) recordAuditDrop() {
+	drops := s.auditDrops.Add(1)
+	now := time.Now().Unix()
+	last := s.lastDropLog.Load()
+	if now-last >= 60 && s.lastDropLog.CompareAndSwap(last, now) {
+		log.Printf("[store] warning: audit queue saturated, total dropped events=%d", drops)
 	}
 }
 
@@ -120,6 +179,12 @@ func (s *Store) FlushAudit() {
 	close(s.auditCh)
 	s.auditMu.Unlock()
 	s.auditWG.Wait()
+}
+
+// Checkpoint runs a passive WAL checkpoint and query planner optimization.
+func (s *Store) Checkpoint() {
+	_, _ = s.wdb.Exec(`PRAGMA wal_checkpoint(PASSIVE)`)
+	_, _ = s.wdb.Exec(`PRAGMA optimize`)
 }
 
 // Ping verifies read pool responsiveness for health checks.
@@ -159,6 +224,39 @@ func (s *Store) loadRevokedSessions() error {
 	return rows.Err()
 }
 
+func tableHasColumn(db *sql.DB, table, column string) (bool, error) {
+	rows, err := db.Query(`PRAGMA table_info(` + table + `)`)
+	if err != nil {
+		return false, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var cid int
+		var name, ctype string
+		var notNull, pk int
+		var dflt sql.NullString
+		if err := rows.Scan(&cid, &name, &ctype, &notNull, &dflt, &pk); err != nil {
+			return false, err
+		}
+		if name == column {
+			return true, nil
+		}
+	}
+	return false, rows.Err()
+}
+
+func ensureColumn(db *sql.DB, table, column, defSQL string) error {
+	has, err := tableHasColumn(db, table, column)
+	if err != nil {
+		return err
+	}
+	if has {
+		return nil
+	}
+	_, err = db.Exec(`ALTER TABLE ` + table + ` ADD COLUMN ` + defSQL)
+	return err
+}
+
 func initSchema(db *sql.DB) error {
 	const ddl = `
 CREATE TABLE IF NOT EXISTS tasks (
@@ -167,6 +265,7 @@ CREATE TABLE IF NOT EXISTS tasks (
 	root_task_id TEXT NOT NULL DEFAULT '',
 	hop_count INTEGER NOT NULL DEFAULT 0,
 	idempotency_key TEXT NOT NULL DEFAULT '',
+	idemp_hash TEXT NOT NULL DEFAULT '',
 	from_role TEXT NOT NULL,
 	to_role TEXT NOT NULL,
 	kind TEXT NOT NULL,
@@ -183,6 +282,8 @@ CREATE TABLE IF NOT EXISTS tasks (
 	question TEXT NOT NULL DEFAULT '',
 	claimed_by TEXT NOT NULL DEFAULT '',
 	lease_expires_at INTEGER NOT NULL DEFAULT 0,
+	dispatch_attempts INTEGER NOT NULL DEFAULT 0,
+	next_dispatch_at INTEGER NOT NULL DEFAULT 0,
 	started_at TEXT NOT NULL DEFAULT '',
 	summary TEXT NOT NULL DEFAULT '',
 	result_artifact_ids_json TEXT NOT NULL DEFAULT '[]',
@@ -276,11 +377,12 @@ CREATE INDEX IF NOT EXISTS idx_audit_created ON audit_log(created_at);
 		return fmt.Errorf("read schema version: %w", err)
 	}
 	if schemaVer < 2 {
-		// Backwards-compatible column migrations for existing databases.
-		_, _ = db.Exec(`ALTER TABLE tasks ADD COLUMN started_at TEXT NOT NULL DEFAULT ''`)
-		_, _ = db.Exec(`ALTER TABLE uploads ADD COLUMN sha_state BLOB`)
-
-		// Backfill task_artifacts junction table once from existing JSON arrays (idempotent).
+		if err := ensureColumn(db, "tasks", "started_at", "started_at TEXT NOT NULL DEFAULT ''"); err != nil {
+			return fmt.Errorf("migrate tasks.started_at: %w", err)
+		}
+		if err := ensureColumn(db, "uploads", "sha_state", "sha_state BLOB"); err != nil {
+			return fmt.Errorf("migrate uploads.sha_state: %w", err)
+		}
 		if _, err := db.Exec(`INSERT OR IGNORE INTO task_artifacts (artifact_id, task_id)
 			SELECT j.value, t.id FROM tasks t, json_each(t.artifact_ids_json) j
 			WHERE t.artifact_ids_json != '[]' AND typeof(j.value) = 'text' AND j.value != ''`); err != nil {
@@ -296,7 +398,21 @@ CREATE INDEX IF NOT EXISTS idx_audit_created ON audit_log(created_at);
 			WHERE m.artifact_ids_json != '[]' AND typeof(j.value) = 'text' AND j.value != ''`); err != nil {
 			return fmt.Errorf("backfill message artifacts: %w", err)
 		}
-		if _, err := db.Exec(`PRAGMA user_version = 2`); err != nil {
+	}
+	if schemaVer < 3 {
+		for _, col := range []struct{ name, def string }{
+			{"idemp_hash", "idemp_hash TEXT NOT NULL DEFAULT ''"},
+			{"dispatch_attempts", "dispatch_attempts INTEGER NOT NULL DEFAULT 0"},
+			{"next_dispatch_at", "next_dispatch_at INTEGER NOT NULL DEFAULT 0"},
+		} {
+			if err := ensureColumn(db, "tasks", col.name, col.def); err != nil {
+				return fmt.Errorf("migrate tasks.%s: %w", col.name, err)
+			}
+		}
+		if _, err := db.Exec(`CREATE INDEX IF NOT EXISTS idx_tasks_next_dispatch ON tasks(to_role, status, next_dispatch_at)`); err != nil {
+			return fmt.Errorf("create idx_tasks_next_dispatch: %w", err)
+		}
+		if _, err := db.Exec(`PRAGMA user_version = 3`); err != nil {
 			return fmt.Errorf("set schema version: %w", err)
 		}
 	}
@@ -304,7 +420,6 @@ CREATE INDEX IF NOT EXISTS idx_audit_created ON audit_log(created_at);
 }
 
 // Subscribe registers a single buffered notification channel across one or more keys.
-// Callers must invoke the returned unsubscribe function when done.
 func (s *Store) Subscribe(keys ...string) (<-chan struct{}, func()) {
 	ch := make(chan struct{}, 1)
 	s.wakeMu.Lock()

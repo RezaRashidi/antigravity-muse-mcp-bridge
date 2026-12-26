@@ -103,6 +103,7 @@ func cmdServe(args []string) error {
 	secHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("X-Content-Type-Options", "nosniff")
 		w.Header().Set("X-Frame-Options", "DENY")
+		w.Header().Set("Referrer-Policy", "no-referrer")
 		w.Header().Set("Cache-Control", "no-store")
 		mux.ServeHTTP(w, r)
 	})
@@ -132,7 +133,7 @@ func cmdServe(args []string) error {
 	}()
 	go func() {
 		defer wg.Done()
-		watchConfigTokens(ctx, *cfgPath, guard)
+		watchConfig(ctx, *cfgPath, guard, artMgr, bridge, mcpSrv)
 	}()
 
 	shutdownDone := make(chan struct{})
@@ -158,9 +159,8 @@ func cmdServe(args []string) error {
 	return nil
 }
 
-// watchConfigTokens hot-reloads tokens on SIGHUP or config.json changes so token revocations
-// take effect immediately without requiring a service restart.
-func watchConfigTokens(ctx context.Context, cfgPath string, guard *auth.Guard) {
+// watchConfig hot-reloads tokens, origin/ephemeral policy, and runtime limits on SIGHUP or config changes.
+func watchConfig(ctx context.Context, cfgPath string, guard *auth.Guard, art *artifacts.Manager, bridge *agy.Bridge, mcpSrv *mcp.Server) {
 	hup := make(chan os.Signal, 1)
 	signal.Notify(hup, syscall.SIGHUP)
 	defer signal.Stop(hup)
@@ -173,13 +173,26 @@ func watchConfigTokens(ctx context.Context, cfgPath string, guard *auth.Guard) {
 	}
 
 	reload := func(reason string) bool {
+		if warn, err := config.CheckFilePermissions(cfgPath); err != nil {
+			log.Printf("[agy-muse-mcp] config reload (%s) rejected: %v", reason, err)
+			return false
+		} else if warn != "" {
+			log.Printf("[agy-muse-mcp] security warning: %s", warn)
+		}
 		newCfg, err := config.Load(cfgPath)
 		if err != nil {
-			log.Printf("[agy-muse-mcp] token reload (%s) failed: %v", reason, err)
+			log.Printf("[agy-muse-mcp] config reload (%s) failed: %v", reason, err)
 			return false
 		}
-		guard.ReloadTokens(newCfg.Tokens)
-		log.Printf("[agy-muse-mcp] reloaded %d token records (%s)", len(newCfg.Tokens), reason)
+		if err := config.ValidateSigningSecret(newCfg.SigningSecret); err != nil {
+			log.Printf("[agy-muse-mcp] config reload (%s) rejected invalid signing_secret: %v", reason, err)
+			return false
+		}
+		guard.ReloadPolicy(newCfg)
+		art.UpdateConfig(newCfg)
+		bridge.UpdateConfig(newCfg)
+		mcpSrv.UpdateConfig(newCfg)
+		log.Printf("[agy-muse-mcp] reloaded config (%d token records, %s)", len(newCfg.Tokens), reason)
 		return true
 	}
 

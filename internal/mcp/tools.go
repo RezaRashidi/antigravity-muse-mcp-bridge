@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	sdkmcp "github.com/modelcontextprotocol/go-sdk/mcp"
 
@@ -46,7 +47,7 @@ func (s *Server) toolCreateTask(ctx context.Context, req *sdkmcp.CallToolRequest
 	in.Model = strings.TrimSpace(in.Model)
 	in.ParentTaskID = strings.TrimSpace(in.ParentTaskID)
 	in.IdempotencyKey = strings.TrimSpace(in.IdempotencyKey)
-	if in.Prompt == "" || len(in.Prompt) > 32000 {
+	if in.Prompt == "" || utf8.RuneCountInString(in.Prompt) > 32000 || len(in.Prompt) > 128000 {
 		return toolErr("prompt is required (max 32000 chars)")
 	}
 	if len(in.ArtifactIDs) > 20 || len(in.Params) > 16*1024 || len(in.Model) > 64 || len(in.IdempotencyKey) > 128 || len(in.GitBranch) > 120 || len(in.ParentTaskID) > 128 || len(in.ProjectKey) > 128 {
@@ -78,21 +79,22 @@ func (s *Server) toolCreateTask(ctx context.Context, req *sdkmcp.CallToolRequest
 		return toolErr("forbidden role")
 	}
 
+	cfg := s.cfgNow()
 	if toRole == config.RoleAntigravity {
-		if len(s.cfg.AllowedProjects) == 0 {
-			if !s.cfg.AllowUnscopedWorkspace {
+		if len(cfg.AllowedProjects) == 0 {
+			if !cfg.AllowUnscopedWorkspace {
 				return toolErr("no allowed_projects configured on bridge")
 			}
 		} else {
 			effProj := in.ProjectKey
 			if effProj == "" {
-				effProj = s.cfg.DefaultProjectKey
+				effProj = cfg.DefaultProjectKey
 			}
-			if _, ok := s.cfg.AllowedProjects[effProj]; !ok {
+			if _, ok := cfg.AllowedProjects[effProj]; !ok {
 				return toolErr(fmt.Sprintf("project_key %q is not allowlisted", effProj))
 			}
 		}
-		if _, err := agy.ValidateModel(in.Model, s.cfg.AllowedModels); err != nil {
+		if _, err := agy.ValidateModel(in.Model, cfg.AllowedModels); err != nil {
 			return toolErr(err.Error())
 		}
 	}
@@ -121,7 +123,7 @@ func (s *Server) toolCreateTask(ctx context.Context, req *sdkmcp.CallToolRequest
 		GitBranch:      branch,
 		Model:          in.Model,
 		ArtifactIDs:    in.ArtifactIDs,
-		MaxHops:        s.cfg.MaxHops,
+		MaxHops:        cfg.MaxHops,
 	})
 	if err != nil {
 		s.store.LogAudit(p.Role, p.TokenID, ip, "create_task", "", "error", auth.Redact(err.Error()))
@@ -199,6 +201,7 @@ func (s *Server) toolRequestInput(ctx context.Context, req *sdkmcp.CallToolReque
 	if err != nil {
 		return toolErr(err.Error())
 	}
+	s.guard.InvalidateTaskCache(t.ID)
 	s.store.LogAudit(p.Role, p.TokenID, ip, "request_input", t.ID, "ok", fmt.Sprintf("human=%v", in.RequiresHumanApproval))
 	return toolOK(t)
 }
@@ -220,9 +223,10 @@ func (s *Server) toolHeartbeat(ctx context.Context, req *sdkmcp.CallToolRequest)
 	if !checkScopedTask(p, in.TaskID) {
 		return toolErr("task not found")
 	}
+	cfg := s.cfgNow()
 	leaseSec := 180
 	if p.Role == config.RoleAntigravity {
-		leaseSec = max(300, s.cfg.TaskTimeoutMin*60)
+		leaseSec = max(300, cfg.TaskTimeoutMin*60)
 	}
 	t, err := s.store.HeartbeatTask(in.TaskID, p.Role, strings.TrimSpace(in.ProgressNote), leaseSec)
 	if err != nil {
@@ -266,7 +270,10 @@ func (s *Server) toolDeliverResult(ctx context.Context, req *sdkmcp.CallToolRequ
 	if err != nil {
 		return toolErr(err.Error())
 	}
-	if changed && t.ToRole == config.RoleAntigravity && t.AgyConversationID != "" && s.cfg.AutoArchiveDone && s.agy != nil {
+	if changed {
+		s.guard.InvalidateTaskCache(t.ID)
+	}
+	if changed && t.ToRole == config.RoleAntigravity && t.AgyConversationID != "" && s.cfgNow().AutoArchiveDone && s.agy != nil {
 		cid := t.AgyConversationID
 		s.goBackground(func() {
 			aCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
@@ -322,13 +329,26 @@ func (s *Server) toolCancelTask(ctx context.Context, req *sdkmcp.CallToolRequest
 	if err != nil {
 		return toolErr(err.Error())
 	}
+	cancelPending := false
+	if changed {
+		s.guard.InvalidateTaskCache(t.ID)
+	}
 	if changed && t.AgyConversationID != "" && s.agy != nil {
-		cCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
-		_ = s.agy.CancelConversation(cCtx, t.AgyConversationID)
+		// Use a detached context so client disconnects cannot abort cancelling the running conversation.
+		cCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		if cErr := s.agy.CancelConversation(cCtx, t.AgyConversationID); cErr != nil {
+			cancelPending = true
+			s.agy.EnqueueCancel(t.AgyConversationID)
+			s.store.LogAudit(p.Role, p.TokenID, ip, "cancel_conversation", t.ID, "retry_queued", auth.Redact(cErr.Error()))
+		}
 		cancel()
 	}
 	if changed {
 		s.store.LogAudit(p.Role, p.TokenID, ip, "cancel_task", t.ID, "ok", auth.Redact(strings.TrimSpace(in.Reason)))
 	}
-	return toolOK(map[string]any{"task_id": t.ID, "status": t.Status, "changed": changed})
+	resp := map[string]any{"task_id": t.ID, "status": t.Status, "changed": changed}
+	if cancelPending {
+		resp["cancel_pending"] = true
+	}
+	return toolOK(resp)
 }

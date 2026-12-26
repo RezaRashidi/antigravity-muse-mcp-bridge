@@ -127,13 +127,33 @@ func (s *Store) PruneOldRecords(auditRetentionDays, taskRetentionDays int) {
 	s.revokedMu.Unlock()
 
 	auditCutoff := time.Now().UTC().AddDate(0, 0, -auditRetentionDays).Format(time.RFC3339)
-	_, _ = s.wdb.Exec(`DELETE FROM audit_log WHERE created_at < ?`, auditCutoff)
-	// Hard-cap audit_log at 50,000 newest rows using the primary key index to prevent disk-fill DoS.
-	_, _ = s.wdb.Exec(`DELETE FROM audit_log WHERE id <= (SELECT id FROM audit_log ORDER BY id DESC LIMIT 1 OFFSET 50000)`)
+	s.deleteInBatches(`DELETE FROM audit_log WHERE id IN (SELECT id FROM audit_log WHERE created_at < ? LIMIT 1000)`, auditCutoff)
+	// Hard-cap audit_log at 50,000 newest rows in batches to avoid long write-lock stalls.
+	for i := 0; i < 20; i++ {
+		res, err := s.wdb.Exec(`DELETE FROM audit_log WHERE id IN (SELECT id FROM audit_log WHERE id <= (SELECT id FROM audit_log ORDER BY id DESC LIMIT 1 OFFSET 50000) LIMIT 1000)`)
+		if err != nil {
+			break
+		}
+		if n, _ := res.RowsAffected(); n < 1000 {
+			break
+		}
+	}
 
 	taskCutoff := time.Now().UTC().AddDate(0, 0, -taskRetentionDays).Format(time.RFC3339)
-	_, _ = s.wdb.Exec(`DELETE FROM tasks WHERE status IN (?, ?, ?) AND updated_at < ?`,
+	s.deleteInBatches(`DELETE FROM tasks WHERE id IN (SELECT id FROM tasks WHERE status IN (?, ?, ?) AND updated_at < ? LIMIT 500)`,
 		StatusDone, StatusFailed, StatusCanceled, taskCutoff)
+}
+
+func (s *Store) deleteInBatches(query string, args ...any) {
+	for i := 0; i < 20; i++ {
+		res, err := s.wdb.Exec(query, args...)
+		if err != nil {
+			return
+		}
+		if n, _ := res.RowsAffected(); n == 0 {
+			return
+		}
+	}
 }
 
 // AddMessage atomically appends a message and only resumes non-human-gated needs_input tasks.
@@ -227,6 +247,7 @@ func (s *Store) LogAudit(actorRole, actorID, remoteIP, action, taskID, status, d
 		select {
 		case s.auditCh <- ev:
 		default:
+			s.recordAuditDrop()
 		}
 	}
 	s.auditMu.RUnlock()

@@ -10,8 +10,10 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"agy-muse-mcp/internal/auth"
@@ -46,10 +48,11 @@ type uploadLockEntry struct {
 
 // Manager handles artifact persistence, HTTP endpoints, and background reaping.
 type Manager struct {
-	cfg   *config.Config
-	store *store.Store
-	guard *auth.Guard
+	cfgPtr atomic.Pointer[config.Config]
+	store  *store.Store
+	guard  *auth.Guard
 
+	diskMu      sync.Mutex
 	lockMu      sync.Mutex
 	uploadLocks map[string]*uploadLockEntry
 }
@@ -62,12 +65,24 @@ func NewManager(cfg *config.Config, st *store.Store, guard *auth.Guard) (*Manage
 	if err := os.MkdirAll(filepath.Join(cfg.ArtifactDir, "tmp"), 0o700); err != nil {
 		return nil, fmt.Errorf("mkdir artifacts/tmp: %w", err)
 	}
-	return &Manager{
-		cfg:         cfg,
+	m := &Manager{
 		store:       st,
 		guard:       guard,
 		uploadLocks: map[string]*uploadLockEntry{},
-	}, nil
+	}
+	m.cfgPtr.Store(cfg)
+	return m, nil
+}
+
+func (m *Manager) cfgNow() *config.Config {
+	return m.cfgPtr.Load()
+}
+
+// UpdateConfig atomically swaps the live runtime configuration snapshot.
+func (m *Manager) UpdateConfig(cfg *config.Config) {
+	if cfg != nil {
+		m.cfgPtr.Store(cfg)
+	}
 }
 
 func (m *Manager) lockUpload(id string) func() {
@@ -95,26 +110,41 @@ func (m *Manager) lockUpload(id string) func() {
 	}
 }
 
+// checkFreeDisk enforces MinFreeDiskBytes fail-closed on Unix while subtracting
+// unreceived bytes already reserved by concurrent active upload sessions.
 func (m *Manager) checkFreeDisk(addBytes int64) error {
-	if m.cfg.MinFreeDiskBytes <= 0 {
+	cfg := m.cfgNow()
+	if cfg.MinFreeDiskBytes <= 0 || runtime.GOOS == "windows" {
 		return nil
 	}
-	avail, err := availableDiskBytes(m.cfg.ArtifactDir)
+	avail, err := availableDiskBytes(cfg.ArtifactDir)
 	if err != nil || avail == 0 {
-		return nil
+		return fmt.Errorf("%w: unable to verify free disk space", store.ErrQuotaExceeded)
 	}
-	need := uint64(m.cfg.MinFreeDiskBytes)
+	reserved, rErr := m.store.ReservedUploadBytes()
+	if rErr != nil {
+		return fmt.Errorf("%w: unable to verify reserved upload space", store.ErrQuotaExceeded)
+	}
+	effectiveAvail := avail
+	if reserved > 0 {
+		if uint64(reserved) >= effectiveAvail {
+			effectiveAvail = 0
+		} else {
+			effectiveAvail -= uint64(reserved)
+		}
+	}
+	need := uint64(cfg.MinFreeDiskBytes)
 	if addBytes > 0 {
 		need += uint64(addBytes)
 	}
-	if avail < need {
-		return fmt.Errorf("%w: insufficient free disk space (%d bytes free)", store.ErrQuotaExceeded, avail)
+	if effectiveAvail < need {
+		return fmt.Errorf("%w: insufficient free disk space (%d bytes effective free, %d needed)", store.ErrQuotaExceeded, effectiveAvail, need)
 	}
 	return nil
 }
 
 func fsyncFile(path string) error {
-	f, err := os.Open(path)
+	f, err := os.Open(path) // #nosec G304 -- internal managed artifact path
 	if err != nil {
 		return err
 	}
@@ -124,7 +154,7 @@ func fsyncFile(path string) error {
 }
 
 func syncDir(dir string) error {
-	d, err := os.Open(dir)
+	d, err := os.Open(dir) // #nosec G304 -- internal managed artifact directory
 	if err != nil {
 		return err
 	}
@@ -134,18 +164,19 @@ func syncDir(dir string) error {
 }
 
 func (m *Manager) checkDiskQuota(addBytes int64) error {
+	cfg := m.cfgNow()
 	if err := m.checkFreeDisk(addBytes); err != nil {
 		return err
 	}
-	if addBytes <= 0 || m.cfg.MaxArtifactDiskBytes <= 0 {
+	if addBytes <= 0 || cfg.MaxArtifactDiskBytes <= 0 {
 		return nil
 	}
 	used, err := m.store.TotalStorageBytes()
 	if err != nil {
 		return fmt.Errorf("storage quota check failed")
 	}
-	if used+addBytes > m.cfg.MaxArtifactDiskBytes {
-		return fmt.Errorf("%w (%d/%d bytes)", store.ErrQuotaExceeded, used, m.cfg.MaxArtifactDiskBytes)
+	if used+addBytes > cfg.MaxArtifactDiskBytes {
+		return fmt.Errorf("%w (%d/%d bytes)", store.ErrQuotaExceeded, used, cfg.MaxArtifactDiskBytes)
 	}
 	return nil
 }
@@ -174,10 +205,11 @@ func (m *Manager) RegisterRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("/artifacts/", m.handleArtifactDownload)
 }
 
-// SaveBytes saves raw bytes as a managed artifact with atomic disk quota enforcement.
+// SaveBytes saves raw bytes atomically via tmp/ + fsync + rename with disk quota enforcement.
 func (m *Manager) SaveBytes(ownerRole, taskID, filename, mimeType string, data []byte) (*ArtifactView, error) {
-	if len(data) == 0 || int64(len(data)) > m.cfg.MaxArtifactBytes {
-		return nil, fmt.Errorf("artifact size must be 1..%d bytes", m.cfg.MaxArtifactBytes)
+	cfg := m.cfgNow()
+	if len(data) == 0 || int64(len(data)) > cfg.MaxArtifactBytes {
+		return nil, fmt.Errorf("artifact size must be 1..%d bytes", cfg.MaxArtifactBytes)
 	}
 	sniff := data
 	if len(sniff) > sniffWindow {
@@ -191,10 +223,21 @@ func (m *Manager) SaveBytes(ownerRole, taskID, filename, mimeType string, data [
 		return nil, err
 	}
 	id := "art_" + config.RandomHex(10)
-	diskPath := filepath.Join(m.cfg.ArtifactDir, "files", id+ext)
-	if err := os.WriteFile(diskPath, data, 0o600); err != nil {
-		return nil, fmt.Errorf("write artifact: %w", err)
+	tmpPath := filepath.Join(cfg.ArtifactDir, "tmp", "bytes_"+config.RandomHex(10)+".part")
+	finalPath := filepath.Join(cfg.ArtifactDir, "files", id+ext)
+	if err := os.WriteFile(tmpPath, data, 0o600); err != nil { // #nosec G304 -- internal generated path
+		return nil, fmt.Errorf("write temp artifact: %w", err)
 	}
+	if err := fsyncFile(tmpPath); err != nil {
+		_ = os.Remove(tmpPath)
+		return nil, fmt.Errorf("sync temp artifact: %w", err)
+	}
+	if err := os.Rename(tmpPath, finalPath); err != nil {
+		_ = os.Remove(tmpPath)
+		return nil, fmt.Errorf("finalize artifact: %w", err)
+	}
+	_ = syncDir(filepath.Dir(finalPath))
+
 	sum := sha256.Sum256(data)
 	art := store.Artifact{
 		ID:        id,
@@ -204,10 +247,11 @@ func (m *Manager) SaveBytes(ownerRole, taskID, filename, mimeType string, data [
 		MimeType:  normMIME,
 		SizeBytes: int64(len(data)),
 		SHA256:    hex.EncodeToString(sum[:]),
-		DiskPath:  diskPath,
+		DiskPath:  finalPath,
 	}
-	if err := m.store.SaveArtifactAtomic(art, m.cfg.MaxArtifactDiskBytes, ""); err != nil {
-		_ = os.Remove(diskPath)
+	if err := m.store.SaveArtifactAtomic(art, cfg.MaxArtifactDiskBytes, ""); err != nil {
+		_ = os.Remove(finalPath)
+		_ = syncDir(filepath.Dir(finalPath))
 		return nil, err
 	}
 	v := m.View(&art, ownerRole)
@@ -216,26 +260,30 @@ func (m *Manager) SaveBytes(ownerRole, taskID, filename, mimeType string, data [
 
 // SaveReader streams a reader directly to disk and SHA-256 without buffering the full file in RAM.
 func (m *Manager) SaveReader(ownerRole, taskID, filename, mimeType string, r io.Reader, maxBytes int64, imagesOnly bool) (*ArtifactView, error) {
-	if maxBytes <= 0 || maxBytes > m.cfg.MaxArtifactBytes {
-		maxBytes = m.cfg.MaxArtifactBytes
+	cfg := m.cfgNow()
+	if maxBytes <= 0 || maxBytes > cfg.MaxArtifactBytes {
+		maxBytes = cfg.MaxArtifactBytes
+	}
+	if err := m.checkFreeDisk(maxBytes); err != nil {
+		return nil, err
 	}
 	remainingQuota := int64(-1)
-	if m.cfg.MaxArtifactDiskBytes > 0 {
+	if cfg.MaxArtifactDiskBytes > 0 {
 		used, qErr := m.store.TotalStorageBytes()
 		if qErr != nil {
 			return nil, fmt.Errorf("storage quota check failed")
 		}
-		remainingQuota = m.cfg.MaxArtifactDiskBytes - used
+		remainingQuota = cfg.MaxArtifactDiskBytes - used
 		if remainingQuota <= 0 {
-			return nil, fmt.Errorf("%w (%d/%d bytes)", store.ErrQuotaExceeded, used, m.cfg.MaxArtifactDiskBytes)
+			return nil, fmt.Errorf("%w (%d/%d bytes)", store.ErrQuotaExceeded, used, cfg.MaxArtifactDiskBytes)
 		}
 	}
 	streamCap := maxBytes
 	if remainingQuota > 0 && remainingQuota < streamCap {
 		streamCap = remainingQuota
 	}
-	tmpPath := filepath.Join(m.cfg.ArtifactDir, "tmp", "stream_"+config.RandomHex(10)+".part")
-	dst, err := os.OpenFile(tmpPath, os.O_CREATE|os.O_WRONLY|os.O_EXCL, 0o600)
+	tmpPath := filepath.Join(cfg.ArtifactDir, "tmp", "stream_"+config.RandomHex(10)+".part")
+	dst, err := os.OpenFile(tmpPath, os.O_CREATE|os.O_WRONLY|os.O_EXCL, 0o600) // #nosec G304 -- internal generated path
 	if err != nil {
 		return nil, fmt.Errorf("create temp artifact: %w", err)
 	}
@@ -255,19 +303,25 @@ func (m *Manager) SaveReader(ownerRole, taskID, filename, mimeType string, r io.
 	if remainingQuota > 0 && written > remainingQuota {
 		return nil, store.ErrQuotaExceeded
 	}
+	if err := m.checkFreeDisk(0); err != nil {
+		return nil, err
+	}
 	normMIME, ext, ok := normalizeAllowedMIME(mimeType, sniff.buf)
 	if !ok || (imagesOnly && !strings.HasPrefix(normMIME, "image/")) {
 		return nil, fmt.Errorf("disallowed mime type %q", mimeType)
 	}
 	id := "art_" + config.RandomHex(10)
-	finalPath := filepath.Join(m.cfg.ArtifactDir, "files", id+ext)
+	finalPath := filepath.Join(cfg.ArtifactDir, "files", id+ext)
 	if err := os.Rename(tmpPath, finalPath); err != nil {
 		return nil, fmt.Errorf("finalize artifact: %w", err)
 	}
 	tmpPath = ""
 	now := time.Now()
 	_ = os.Chtimes(finalPath, now, now)
-	_ = fsyncFile(finalPath)
+	if err := fsyncFile(finalPath); err != nil {
+		_ = os.Remove(finalPath)
+		return nil, fmt.Errorf("flush artifact: %w", err)
+	}
 	_ = syncDir(filepath.Dir(finalPath))
 
 	art := store.Artifact{
@@ -280,8 +334,9 @@ func (m *Manager) SaveReader(ownerRole, taskID, filename, mimeType string, r io.
 		SHA256:    hex.EncodeToString(h.Sum(nil)),
 		DiskPath:  finalPath,
 	}
-	if err := m.store.SaveArtifactAtomic(art, m.cfg.MaxArtifactDiskBytes, ""); err != nil {
+	if err := m.store.SaveArtifactAtomic(art, cfg.MaxArtifactDiskBytes, ""); err != nil {
 		_ = os.Remove(finalPath)
+		_ = syncDir(filepath.Dir(finalPath))
 		return nil, err
 	}
 	v := m.View(&art, ownerRole)

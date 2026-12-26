@@ -10,13 +10,14 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"agy-muse-mcp/internal/config"
 	"agy-muse-mcp/internal/store"
 )
 
 // SaveFromFile validates a local file path against the strict fail-closed allowlist using
-// os.OpenRoot + inode-verified no-symlink checks (TOCTOU-safe), verifies magic bytes, and streams to storage.
+// os.OpenRoot + inode-verified no-symlink/no-hardlink checks, verifies magic bytes, and streams atomically.
 func (m *Manager) SaveFromFile(ownerRole, taskID, localPath, filename, mimeType string) (*ArtifactView, error) {
 	roots, err := m.allowedUploadRoots(ownerRole, strings.TrimSpace(taskID))
 	if err != nil {
@@ -26,16 +27,15 @@ func (m *Manager) SaveFromFile(ownerRole, taskID, localPath, filename, mimeType 
 }
 
 // SaveFromDaemonFile safely ingests an image file saved by the local antigravity-daemon.
+// Never falls back to scanning antigravity/brain so images cannot leak across conversations.
 func (m *Manager) SaveFromDaemonFile(ownerRole, savedPath, filename, mimeType string) (*ArtifactView, error) {
+	cfg := m.cfgNow()
 	var roots []string
-	if strings.TrimSpace(m.cfg.DaemonMediaDir) != "" {
-		roots = []string{strings.TrimSpace(m.cfg.DaemonMediaDir)}
+	if strings.TrimSpace(cfg.DaemonMediaDir) != "" {
+		roots = []string{strings.TrimSpace(cfg.DaemonMediaDir)}
 	} else {
-		roots = []string{
-			filepath.Join(m.cfg.AntigravityHome, "media"),
-			filepath.Join(m.cfg.AntigravityHome, "brain"),
-		}
-		roots = append(roots, m.cfg.AllowedUploadDirs...)
+		roots = []string{filepath.Join(cfg.AntigravityHome, "media")}
+		roots = append(roots, cfg.AllowedUploadDirs...)
 	}
 	return m.saveConfinedFile(ownerRole, "", savedPath, filename, mimeType, roots, true)
 }
@@ -45,10 +45,11 @@ func isSafeConvID(id string) bool {
 }
 
 func (m *Manager) allowedUploadRoots(ownerRole, taskID string) ([]string, error) {
-	brainRoot := filepath.Join(m.cfg.AntigravityHome, "brain")
+	cfg := m.cfgNow()
+	brainRoot := filepath.Join(cfg.AntigravityHome, "brain")
 	if ownerRole == config.RoleAdmin {
 		roots := []string{brainRoot}
-		roots = append(roots, m.cfg.AllowedUploadDirs...)
+		roots = append(roots, cfg.AllowedUploadDirs...)
 		return roots, nil
 	}
 	var roots []string
@@ -69,7 +70,7 @@ func (m *Manager) allowedUploadRoots(ownerRole, taskID string) ([]string, error)
 			}
 		}
 	}
-	roots = append(roots, m.cfg.AllowedUploadDirs...)
+	roots = append(roots, cfg.AllowedUploadDirs...)
 	if len(roots) == 0 {
 		return nil, fmt.Errorf("task_id with an active Antigravity conversation (or allowed_upload_dirs) is required for upload_artifact")
 	}
@@ -77,6 +78,7 @@ func (m *Manager) allowedUploadRoots(ownerRole, taskID string) ([]string, error)
 }
 
 func (m *Manager) saveConfinedFile(ownerRole, taskID, localPath, filename, mimeType string, roots []string, imagesOnly bool) (*ArtifactView, error) {
+	cfg := m.cfgNow()
 	cleaned := strings.TrimSpace(localPath)
 	if cleaned == "" || !filepath.IsAbs(cleaned) {
 		return nil, fmt.Errorf("local_path must be an absolute path")
@@ -100,7 +102,7 @@ func (m *Manager) saveConfinedFile(ownerRole, taskID, localPath, filename, mimeT
 	}
 	defer rootFS.Close()
 
-	// Reject any symlink component inside rootDir without dereferencing targets, and verify inode after Open.
+	// Reject any symlink component inside rootDir, verify inode after Open, and reject hardlinks (Nlink > 1).
 	linfo, err := verifyNoSymlinkInRoot(rootFS, relPath)
 	if err != nil {
 		return nil, err
@@ -115,11 +117,11 @@ func (m *Manager) saveConfinedFile(ownerRole, taskID, localPath, filename, mimeT
 	if err != nil {
 		return nil, fmt.Errorf("local_path is invalid or inaccessible")
 	}
-	if !st.Mode().IsRegular() || !os.SameFile(linfo, st) {
-		return nil, fmt.Errorf("local_path must be an unchanged regular file")
+	if !st.Mode().IsRegular() || !os.SameFile(linfo, st) || isHardlinked(st) {
+		return nil, fmt.Errorf("local_path must be an unchanged single-link regular file")
 	}
-	if st.Size() <= 0 || st.Size() > m.cfg.MaxArtifactBytes {
-		return nil, fmt.Errorf("file size must be 1..%d bytes", m.cfg.MaxArtifactBytes)
+	if st.Size() <= 0 || st.Size() > cfg.MaxArtifactBytes {
+		return nil, fmt.Errorf("file size must be 1..%d bytes", cfg.MaxArtifactBytes)
 	}
 	if err := m.checkDiskQuota(st.Size()); err != nil {
 		return nil, err
@@ -145,18 +147,34 @@ func (m *Manager) saveConfinedFile(ownerRole, taskID, localPath, filename, mimeT
 	}
 
 	id := "art_" + config.RandomHex(10)
-	diskPath := filepath.Join(m.cfg.ArtifactDir, "files", id+ext)
-	dst, err := os.OpenFile(diskPath, os.O_CREATE|os.O_WRONLY|os.O_EXCL, 0o600)
+	tmpPath := filepath.Join(cfg.ArtifactDir, "tmp", "local_"+config.RandomHex(10)+".part")
+	finalPath := filepath.Join(cfg.ArtifactDir, "files", id+ext)
+	dst, err := os.OpenFile(tmpPath, os.O_CREATE|os.O_WRONLY|os.O_EXCL, 0o600) // #nosec G304 -- internal generated path
 	if err != nil {
-		return nil, fmt.Errorf("create artifact file: %w", err)
+		return nil, fmt.Errorf("create temp artifact file: %w", err)
 	}
+	defer func() {
+		if tmpPath != "" {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+
 	h := sha256.New()
-	written, copyErr := io.Copy(io.MultiWriter(dst, h), io.LimitReader(src, m.cfg.MaxArtifactBytes+1))
+	written, copyErr := io.Copy(io.MultiWriter(dst, h), io.LimitReader(src, cfg.MaxArtifactBytes+1))
 	closeErr := dst.Close()
-	if copyErr != nil || closeErr != nil || written == 0 || written > m.cfg.MaxArtifactBytes {
-		_ = os.Remove(diskPath)
+	if copyErr != nil || closeErr != nil || written == 0 || written > cfg.MaxArtifactBytes {
 		return nil, fmt.Errorf("copy artifact failed")
 	}
+	if err := fsyncFile(tmpPath); err != nil {
+		return nil, fmt.Errorf("flush artifact failed")
+	}
+	if err := os.Rename(tmpPath, finalPath); err != nil {
+		return nil, fmt.Errorf("finalize artifact failed")
+	}
+	tmpPath = ""
+	now := time.Now()
+	_ = os.Chtimes(finalPath, now, now)
+	_ = syncDir(filepath.Dir(finalPath))
 
 	if strings.TrimSpace(filename) == "" {
 		filename = filepath.Base(relPath)
@@ -169,10 +187,11 @@ func (m *Manager) saveConfinedFile(ownerRole, taskID, localPath, filename, mimeT
 		MimeType:  normMIME,
 		SizeBytes: written,
 		SHA256:    hex.EncodeToString(h.Sum(nil)),
-		DiskPath:  diskPath,
+		DiskPath:  finalPath,
 	}
-	if err := m.store.SaveArtifactAtomic(art, m.cfg.MaxArtifactDiskBytes, ""); err != nil {
-		_ = os.Remove(diskPath)
+	if err := m.store.SaveArtifactAtomic(art, cfg.MaxArtifactDiskBytes, ""); err != nil {
+		_ = os.Remove(finalPath)
+		_ = syncDir(filepath.Dir(finalPath))
 		return nil, err
 	}
 	v := m.View(&art, ownerRole)
@@ -219,6 +238,8 @@ func matchLexicalRoot(cleanAbs string, roots []string) (string, string, bool) {
 		cleanRoot := filepath.Clean(root)
 		resolvedRoot := cleanRoot
 		candidates := []string{cleanRoot}
+		// Resolve OS-level prefix symlinks on the root itself (e.g. macOS /var -> /private/var);
+		// all components below rootDir are strictly verified via os.OpenRoot + Lstat.
 		if r, err := filepath.EvalSymlinks(cleanRoot); err == nil {
 			resolvedRoot = r
 			if r != cleanRoot {

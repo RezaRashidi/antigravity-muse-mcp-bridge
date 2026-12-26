@@ -20,7 +20,7 @@ func WithLock(path string, fn func() error) error {
 		return fmt.Errorf("mkdir lock dir: %w", err)
 	}
 	lockPath := path + ".lock"
-	f, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0o600)
+	f, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0o600) // #nosec G304 -- advisory lock file alongside config path
 	if err != nil {
 		return fmt.Errorf("open config lock: %w", err)
 	}

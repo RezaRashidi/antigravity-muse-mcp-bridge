@@ -8,7 +8,7 @@ import (
 )
 
 func (s *Server) buildInstructions(role string) string {
-	base := s.cfg.PublicURL
+	base := s.cfgNow().PublicURL
 	if role == config.RoleAntigravity {
 		return fmt.Sprintf(
 			"Two-way bridge to Muse (muse.ai). Delegate audio, image, and video creation to Muse via create_task: "+
@@ -37,7 +37,8 @@ type toolDef struct {
 }
 
 func (s *Server) toolsForRole(role string) []toolDef {
-	artHint := fmt.Sprintf("Artifact IDs from POST %s/artifacts (multipart field 'file', optional 'task_id'/'mime_type', Bearer auth -> 201 {\"artifact_id\",...}) or chunked POST %s/artifacts/uploads", s.cfg.PublicURL, s.cfg.PublicURL)
+	baseURL := s.cfgNow().PublicURL
+	artHint := fmt.Sprintf("Artifact IDs from POST %s/artifacts (multipart field 'file', optional 'task_id'/'mime_type', Bearer auth -> 201 {\"artifact_id\",...}) or chunked POST %s/artifacts/uploads", baseURL, baseURL)
 	createDesc := "Create an async task for the peer agent (Muse <-> Antigravity). Returns task_id immediately; call wait_task_result(task_id, timeout_sec=25) to wait for quick results or get_task later."
 	kindProp := map[string]any{
 		"type":        "string",
@@ -122,8 +123,9 @@ func (s *Server) toolsForRole(role string) []toolDef {
 				"properties": map[string]any{
 					"direction": map[string]any{"type": "string", "enum": []string{"inbox", "outbox", "all"}},
 					"status":    map[string]any{"type": "string", "enum": []string{"queued", "running", "needs_input", "done", "failed", "canceled"}},
-					"kind":      map[string]any{"type": "string"},
-					"limit":     map[string]any{"type": "integer"},
+					"kind":           map[string]any{"type": "string"},
+					"limit":          map[string]any{"type": "integer"},
+					"include_prompt": map[string]any{"type": "boolean", "description": "Set true to return full task payloads instead of compact summaries"},
 				},
 			},
 		},
@@ -167,7 +169,7 @@ func (s *Server) toolsForRole(role string) []toolDef {
 		},
 		{
 			Name:        "deliver_result",
-			Description: fmt.Sprintf("Mark an assigned task done or failed with summary, artifact_ids, and optional git_branch. Antigravity: call upload_artifact(local_path, task_id) first to register local files. Muse: upload via POST %s/artifacts (multipart field 'file', Bearer auth -> 201 {\"artifact_id\",...}) or >32 MiB via POST %s/artifacts/uploads.", s.cfg.PublicURL, s.cfg.PublicURL),
+			Description: fmt.Sprintf("Mark an assigned task done or failed with summary, artifact_ids, and optional git_branch. Antigravity: call upload_artifact(local_path, task_id) first to register local files. Muse: upload via POST %s/artifacts (multipart field 'file', Bearer auth -> 201 {\"artifact_id\",...}) or >32 MiB via POST %s/artifacts/uploads.", baseURL, baseURL),
 			InputSchema: map[string]any{
 				"type":     "object",
 				"required": []string{"task_id", "status", "summary"},
@@ -196,7 +198,7 @@ func (s *Server) toolsForRole(role string) []toolDef {
 	}
 
 	if role == config.RoleAntigravity || role == config.RoleAdmin {
-		examplePath := filepath.ToSlash(filepath.Join(s.cfg.AntigravityHome, "brain", "<conversation_id>", "image.png"))
+		examplePath := filepath.ToSlash(filepath.Join(s.cfgNow().AntigravityHome, "brain", "<conversation_id>", "image.png"))
 		base = append(base, toolDef{
 			Name:        "upload_artifact",
 			Description: "Register a local file inside the task's scoped brain directory (requires task_id) or an explicit allowed_upload_dirs path as a bridge artifact without needing Bearer tokens in shell.",

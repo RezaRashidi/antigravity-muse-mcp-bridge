@@ -232,3 +232,49 @@ func (s *Store) CancelTaskWithChanged(taskID, reason string) (*Task, bool, error
 	updated, err := s.GetTask(taskID)
 	return updated, aff > 0, err
 }
+
+// RecordDispatchFailure persists retry backoff in SQLite so retries survive restarts without blocking healthy tasks.
+func (s *Store) RecordDispatchFailure(taskID string, maxAttempts int, baseDelay time.Duration, permanent bool, publicErr string) (bool, error) {
+	if maxAttempts <= 0 {
+		maxAttempts = 3
+	}
+	if baseDelay <= 0 {
+		baseDelay = 5 * time.Second
+	}
+	tx, err := s.wdb.Begin()
+	if err != nil {
+		return false, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	var attempts int
+	var status string
+	if err := tx.QueryRow(`SELECT dispatch_attempts, status FROM tasks WHERE id=?`, taskID).Scan(&attempts, &status); err != nil {
+		return false, err
+	}
+	if status != StatusRunning {
+		return false, nil
+	}
+	attempts++
+	now := nowRFC3339()
+	if !permanent && attempts < maxAttempts {
+		nextAt := time.Now().Add(time.Duration(attempts) * baseDelay).UnixMilli()
+		if _, err := tx.Exec(`UPDATE tasks SET status=?, claimed_by='', lease_expires_at=0, dispatch_attempts=?, next_dispatch_at=?, updated_at=? WHERE id=? AND status=?`,
+			StatusQueued, attempts, nextAt, now, taskID, StatusRunning); err != nil {
+			return false, err
+		}
+		if err := tx.Commit(); err != nil {
+			return false, err
+		}
+		return true, nil
+	}
+	if _, err := tx.Exec(`UPDATE tasks SET status=?, summary=?, error_msg=?, dispatch_attempts=?, next_dispatch_at=0, lease_expires_at=0, updated_at=? WHERE id=? AND status=?`,
+		StatusFailed, publicErr, publicErr, attempts, now, taskID, StatusRunning); err != nil {
+		return false, err
+	}
+	if err := tx.Commit(); err != nil {
+		return false, err
+	}
+	s.Notify("task:" + taskID)
+	return false, nil
+}

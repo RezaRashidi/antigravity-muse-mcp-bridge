@@ -21,10 +21,11 @@ import (
 
 // GenerateImage calls local antigravity-daemon /api/media/image/generate and saves it as a signed artifact.
 func (b *Bridge) GenerateImage(ctx context.Context, ownerRole, prompt, aspectRatio, model string) (*artifacts.ArtifactView, error) {
-	if !isLoopbackURL(b.cfg.DaemonURL) {
+	cfg := b.cfgNow()
+	if !isLoopbackURL(cfg.DaemonURL) {
 		return nil, fmt.Errorf("refusing non-loopback daemon_url")
 	}
-	if strings.HasPrefix(strings.ToLower(b.cfg.DaemonURL), "https://") && b.dmErr != nil {
+	if strings.HasPrefix(strings.ToLower(cfg.DaemonURL), "https://") && b.dmErr != nil {
 		return nil, b.dmErr
 	}
 	// Bound concurrent image generations so peak JSON/base64 memory stays well below MemoryMax.
@@ -42,7 +43,7 @@ func (b *Bridge) GenerateImage(ctx context.Context, ownerRole, prompt, aspectRat
 		reqBody["model"] = strings.TrimSpace(model)
 	}
 	raw, _ := json.Marshal(reqBody)
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, strings.TrimRight(b.cfg.DaemonURL, "/")+"/api/media/image/generate", bytes.NewReader(raw))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, strings.TrimRight(cfg.DaemonURL, "/")+"/api/media/image/generate", bytes.NewReader(raw))
 	if err != nil {
 		return nil, err
 	}
@@ -86,8 +87,8 @@ func (b *Bridge) GenerateImage(ctx context.Context, ownerRole, prompt, aspectRat
 }
 
 func (b *Bridge) extractTranscriptReply(convID string) string {
-	p := filepath.Join(b.cfg.AntigravityHome, "brain", convID, ".system_generated", "logs", "transcript.jsonl")
-	f, err := os.Open(p)
+	p := filepath.Join(b.cfgNow().AntigravityHome, "brain", convID, ".system_generated", "logs", "transcript.jsonl")
+	f, err := os.Open(p) // #nosec G304 -- internal conversation transcript path
 	if err != nil {
 		return ""
 	}
@@ -169,7 +170,7 @@ func parseAssistantLine(line []byte) string {
 // transcriptHasAsyncWork reports whether the conversation launched a subagent, timer, or background command.
 // Results are latched when true and incrementally scanned from the previous offset to avoid O(N^2) I/O.
 func (b *Bridge) transcriptHasAsyncWork(convID string) bool {
-	p := filepath.Join(b.cfg.AntigravityHome, "brain", convID, ".system_generated", "logs", "transcript.jsonl")
+	p := filepath.Join(b.cfgNow().AntigravityHome, "brain", convID, ".system_generated", "logs", "transcript.jsonl")
 	st, err := os.Stat(p)
 	if err != nil || !st.Mode().IsRegular() {
 		return false
@@ -206,7 +207,7 @@ func (b *Bridge) transcriptHasAsyncWork(convID string) bool {
 }
 
 func scanFileContainsAnyFrom(path string, startOffset int64, needles [][]byte) (bool, int64) {
-	f, err := os.Open(path)
+	f, err := os.Open(path) // #nosec G304 -- internal conversation transcript path
 	if err != nil {
 		return false, startOffset
 	}

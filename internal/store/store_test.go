@@ -36,4 +36,23 @@ func TestClaimExcludingAndAsyncAuditFlush(t *testing.T) {
 	if err != nil || len(entries) != 1 || entries[0].Action != "test_action" {
 		t.Fatalf("expected flushed audit row, got %+v err=%v", entries, err)
 	}
+
+	// Idempotency key reused with different payload must fail with ErrIdempotencyConflict.
+	_, _, err = st.CreateTask(CreateTaskInput{FromRole: config.RoleMuse, ToRole: config.RoleAntigravity, Kind: "general", Prompt: "one", IdempotencyKey: "k1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := st.CreateTask(CreateTaskInput{FromRole: config.RoleMuse, ToRole: config.RoleAntigravity, Kind: "general", Prompt: "two", IdempotencyKey: "k1"}); err != ErrIdempotencyConflict {
+		t.Fatalf("expected ErrIdempotencyConflict, got %v", err)
+	}
+
+	// Expired lease reclaim inside ClaimNextQueuedTaskExcluding must clear agy_conversation_id.
+	_ = st.SetAgyConversation(t2.ID, "conv-stale")
+	if _, err := st.wdb.Exec(`UPDATE tasks SET lease_expires_at=1 WHERE id=?`, t2.ID); err != nil {
+		t.Fatal(err)
+	}
+	reclaimed, err := st.ClaimNextQueuedTaskExcluding(config.RoleAntigravity, "bridge", 180, []string{t1.ID})
+	if err != nil || reclaimed == nil || reclaimed.ID != t2.ID || reclaimed.AgyConversationID != "" {
+		t.Fatalf("expected reclaimed t2 with cleared convID, got %+v err=%v", reclaimed, err)
+	}
 }

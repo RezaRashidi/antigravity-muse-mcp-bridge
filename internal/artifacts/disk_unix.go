@@ -2,7 +2,10 @@
 
 package artifacts
 
-import "syscall"
+import (
+	"fmt"
+	"syscall"
+)
 
 // availableDiskBytes returns unprivileged available bytes on the filesystem containing dir.
 func availableDiskBytes(dir string) (uint64, error) {
@@ -11,7 +14,7 @@ func availableDiskBytes(dir string) (uint64, error) {
 		return 0, err
 	}
 	if st.Bsize <= 0 {
-		return 0, nil
+		return 0, fmt.Errorf("invalid filesystem block size: %d", st.Bsize)
 	}
 	// Bavail excludes root-reserved blocks so non-root services also stay safe.
 	return st.Bavail * uint64(st.Bsize), nil // #nosec G115 -- guarded by st.Bsize > 0 above

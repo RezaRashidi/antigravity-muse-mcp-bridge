@@ -43,6 +43,7 @@ func (m *Manager) handleUploadInit(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusTooManyRequests, map[string]any{"error": "upload init rate limit exceeded"})
 		return
 	}
+	cfg := m.cfgNow()
 	var in struct {
 		Filename       string `json:"filename"`
 		MimeType       string `json:"mime_type"`
@@ -65,8 +66,8 @@ func (m *Manager) handleUploadInit(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "disallowed mime_type"})
 		return
 	}
-	if in.TotalSize <= 0 || in.TotalSize > m.cfg.MaxArtifactBytes {
-		writeJSON(w, http.StatusBadRequest, map[string]any{"error": fmt.Sprintf("total_size must be 1..%d bytes", m.cfg.MaxArtifactBytes)})
+	if in.TotalSize <= 0 || in.TotalSize > cfg.MaxArtifactBytes {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": fmt.Sprintf("total_size must be 1..%d bytes", cfg.MaxArtifactBytes)})
 		return
 	}
 	if p.ScopedTaskID != "" && strings.TrimSpace(in.TaskID) != p.ScopedTaskID {
@@ -78,7 +79,7 @@ func (m *Manager) handleUploadInit(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	id := "upl_" + config.RandomHex(10)
-	tmpPath := filepath.Join(m.cfg.ArtifactDir, "tmp", id+".part")
+	tmpPath := filepath.Join(cfg.ArtifactDir, "tmp", id+".part")
 	u := store.UploadSession{
 		ID:             id,
 		OwnerRole:      p.Role,
@@ -89,22 +90,31 @@ func (m *Manager) handleUploadInit(w http.ResponseWriter, r *http.Request) {
 		ExpectedSHA256: strings.ToLower(strings.TrimSpace(in.ExpectedSHA256)),
 		TempPath:       tmpPath,
 	}
-	if err := m.checkFreeDisk(in.TotalSize); err != nil {
-		writeJSON(w, http.StatusInsufficientStorage, map[string]any{"error": err.Error()})
+
+	// Serialize free-disk check + reservation insert so concurrent uploads cannot oversubscribe the filesystem.
+	m.diskMu.Lock()
+	diskErr := m.checkFreeDisk(in.TotalSize)
+	var createErr error
+	if diskErr == nil {
+		createErr = m.store.CreateUploadAtomic(u, maxActiveUploadsRole, cfg.MaxArtifactDiskBytes)
+	}
+	m.diskMu.Unlock()
+	if diskErr != nil {
+		writeJSON(w, http.StatusInsufficientStorage, map[string]any{"error": diskErr.Error()})
 		return
 	}
-	if err := m.store.CreateUploadAtomic(u, maxActiveUploadsRole, m.cfg.MaxArtifactDiskBytes); err != nil {
+	if createErr != nil {
 		switch {
-		case errors.Is(err, store.ErrTooManyUploads):
-			writeJSON(w, http.StatusTooManyRequests, map[string]any{"error": err.Error()})
-		case errors.Is(err, store.ErrQuotaExceeded):
-			writeJSON(w, http.StatusInsufficientStorage, map[string]any{"error": err.Error()})
+		case errors.Is(createErr, store.ErrTooManyUploads):
+			writeJSON(w, http.StatusTooManyRequests, map[string]any{"error": createErr.Error()})
+		case errors.Is(createErr, store.ErrQuotaExceeded):
+			writeJSON(w, http.StatusInsufficientStorage, map[string]any{"error": createErr.Error()})
 		default:
 			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "failed to create upload session"})
 		}
 		return
 	}
-	f, err := os.OpenFile(tmpPath, os.O_CREATE|os.O_WRONLY|os.O_EXCL, 0o600)
+	f, err := os.OpenFile(tmpPath, os.O_CREATE|os.O_WRONLY|os.O_EXCL, 0o600) // #nosec G304 -- internal generated path
 	if err != nil {
 		_ = m.store.DeleteUpload(id)
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "failed to create temp file"})
@@ -114,7 +124,7 @@ func (m *Manager) handleUploadInit(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusCreated, map[string]any{
 		"upload_id":  id,
 		"chunk_size": defaultChunkSize,
-		"upload_url": fmt.Sprintf("%s/artifacts/uploads/%s", m.cfg.PublicURL, id),
+		"upload_url": fmt.Sprintf("%s/artifacts/uploads/%s", cfg.PublicURL, id),
 	})
 }
 
@@ -194,7 +204,15 @@ func (m *Manager) handleUploadByID(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusRequestEntityTooLarge, map[string]any{"error": "chunk exceeds allowed chunk/total size"})
 		return
 	}
-	f, err := os.OpenFile(u.TempPath, os.O_WRONLY, 0o600)
+	tmpRoot, err := os.OpenRoot(filepath.Join(m.cfgNow().ArtifactDir, "tmp"))
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "temp storage unavailable"})
+		return
+	}
+	defer tmpRoot.Close()
+
+	baseTemp := filepath.Base(u.TempPath)
+	f, err := tmpRoot.OpenFile(baseTemp, os.O_WRONLY, 0o600)
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "open temp failed"})
 		return
@@ -205,7 +223,6 @@ func (m *Manager) handleUploadByID(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Maintain incremental SHA-256 hash state across chunks so /complete runs in O(1).
 	h := sha256.New()
 	canIncremental := offset == 0
 	if offset > 0 && len(u.SHAState) > 0 {
@@ -225,9 +242,7 @@ func (m *Manager) handleUploadByID(w http.ResponseWriter, r *http.Request) {
 	}
 
 	rc := http.NewResponseController(w)
-	_ = rc.SetReadDeadline(time.Now().Add(5 * time.Minute))
-
-	body := http.MaxBytesReader(w, r.Body, limit)
+	body := newDeadlineReader(http.MaxBytesReader(w, r.Body, limit), rc, maxChunkWallDuration)
 	n, err := io.Copy(io.MultiWriter(writers...), body)
 	if err != nil {
 		_ = f.Truncate(offset)
@@ -250,11 +265,18 @@ func (m *Manager) handleUploadByID(w http.ResponseWriter, r *http.Request) {
 	}
 	newOff := offset + n
 
-	// Fail fast on chunk 0 once we have either the full sniff window or the entire file.
-	if offset == 0 && sniff != nil && (len(sniff.buf) >= sniffWindow || newOff == u.TotalSize) {
-		if _, _, okMIME := normalizeAllowedMIME(u.MimeType, sniff.buf); !okMIME {
+	// Validate chunk 0 immediately: full sniff when enough bytes arrive, or early reject on tiny trick chunks.
+	if offset == 0 && sniff != nil {
+		reject := false
+		if len(sniff.buf) >= sniffWindow || newOff == u.TotalSize {
+			_, _, okMIME := normalizeAllowedMIME(u.MimeType, sniff.buf)
+			reject = !okMIME
+		} else {
+			reject = !earlyChunk0Allowed(u.MimeType, sniff.buf)
+		}
+		if reject {
 			_ = f.Close()
-			_ = os.Remove(u.TempPath)
+			_ = m.removeManagedFile("tmp", u.TempPath)
 			_ = m.store.DeleteUpload(u.ID)
 			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "content failed MIME validation"})
 			return
@@ -303,10 +325,21 @@ func (m *Manager) handleUploadComplete(w http.ResponseWriter, r *http.Request, p
 		writeJSON(w, http.StatusConflict, map[string]any{"error": "incomplete upload", "received": u.ReceivedBytes, "total_size": u.TotalSize})
 		return
 	}
+	cfg := m.cfgNow()
 	rc := http.NewResponseController(w)
-	_ = rc.SetWriteDeadline(time.Now().Add(5 * time.Minute))
+	_ = rc.SetWriteDeadline(time.Now().Add(15 * time.Second))
 
-	f, err := os.Open(u.TempPath)
+	srcDir := filepath.Clean(filepath.Dir(u.TempPath))
+	srcRoot, err := os.OpenRoot(srcDir)
+	if err != nil || (srcDir != filepath.Clean(filepath.Join(cfg.ArtifactDir, "tmp")) && srcDir != filepath.Clean(filepath.Join(cfg.ArtifactDir, "files"))) {
+		if srcRoot != nil {
+			_ = srcRoot.Close()
+		}
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "temp storage invalid"})
+		return
+	}
+	f, err := srcRoot.Open(filepath.Base(u.TempPath))
+	_ = srcRoot.Close()
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "temp missing"})
 		return
@@ -333,7 +366,6 @@ func (m *Manager) handleUploadComplete(w http.ResponseWriter, r *http.Request, p
 		}
 	}
 	if actualSHA == "" {
-		// Fallback for uploads started before incremental SHA state existed.
 		if _, err := f.Seek(0, io.SeekStart); err != nil {
 			_ = f.Close()
 			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "seek failed"})
@@ -363,19 +395,22 @@ func (m *Manager) handleUploadComplete(w http.ResponseWriter, r *http.Request, p
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "content failed MIME validation"})
 		return
 	}
+	if err := m.checkFreeDisk(0); err != nil {
+		writeJSON(w, http.StatusInsufficientStorage, map[string]any{"error": err.Error()})
+		return
+	}
 	artID := "art_" + config.RandomHex(10)
-	finalPath := filepath.Join(m.cfg.ArtifactDir, "files", artID+ext)
+	finalPath := filepath.Join(cfg.ArtifactDir, "files", artID+ext)
 	if err := os.Rename(u.TempPath, finalPath); err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "finalize failed"})
 		return
 	}
-	// Refresh mtime on finalized file so the orphan reaper never mistakes a long upload for an old orphan.
 	now := time.Now()
 	_ = os.Chtimes(finalPath, now, now)
 	if err := fsyncFile(finalPath); err != nil {
+		// Preserve the finalized file on transient fsync/rename failure so the client can retry /complete.
 		if rErr := os.Rename(finalPath, u.TempPath); rErr != nil {
-			_ = os.Remove(finalPath)
-			_ = m.store.DeleteUpload(u.ID)
+			_ = m.store.UpdateUploadTempPath(u.ID, finalPath)
 		}
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "failed to flush artifact"})
 		return
@@ -392,17 +427,16 @@ func (m *Manager) handleUploadComplete(w http.ResponseWriter, r *http.Request, p
 		SHA256:    actualSHA,
 		DiskPath:  finalPath,
 	}
-	if err := m.store.SaveArtifactAtomic(art, m.cfg.MaxArtifactDiskBytes, u.ID); err != nil {
+	if err := m.store.SaveArtifactAtomic(art, cfg.MaxArtifactDiskBytes, u.ID); err != nil {
 		if errors.Is(err, store.ErrQuotaExceeded) {
-			_ = os.Remove(finalPath)
+			_ = m.removeManagedFile("files", finalPath)
 			_ = m.store.DeleteUpload(u.ID)
 			writeJSON(w, http.StatusInsufficientStorage, map[string]any{"error": err.Error()})
 			return
 		}
-		// Roll back rename on transient DB errors so the client can retry /complete without re-uploading.
+		// Roll back rename on transient DB errors; if rename fails, track finalPath on upload row instead of deleting data.
 		if rErr := os.Rename(finalPath, u.TempPath); rErr != nil {
-			_ = os.Remove(finalPath)
-			_ = m.store.DeleteUpload(u.ID)
+			_ = m.store.UpdateUploadTempPath(u.ID, finalPath)
 		}
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "failed to persist artifact"})
 		return

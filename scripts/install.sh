@@ -73,6 +73,18 @@ if [ "$actual" != "$expected" ]; then
   exit 1
 fi
 
+VERIFY_ATTESTATION="${VERIFY_ATTESTATION:-auto}"
+if [ "$VERIFY_ATTESTATION" = "1" ]; then
+  command -v gh >/dev/null 2>&1 || { echo "gh CLI is required when VERIFY_ATTESTATION=1" >&2; exit 1; }
+  gh attestation verify --repo "$REPO" "${tmpdir}/${asset}"
+elif [ "$VERIFY_ATTESTATION" = "auto" ] && command -v gh >/dev/null 2>&1; then
+  if gh auth status >/dev/null 2>&1; then
+    gh attestation verify --repo "$REPO" "${tmpdir}/${asset}"
+  else
+    echo "Skipping SLSA attestation check (gh not authenticated); SHA-256 verified." >&2
+  fi
+fi
+
 mkdir -p -- "$INSTALL_DIR"
 staged="$(mktemp "${INSTALL_DIR}/${BIN_NAME}.XXXXXX")"
 cp -- "${tmpdir}/${asset}" "$staged"

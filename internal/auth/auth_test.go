@@ -64,7 +64,50 @@ func TestHostCheckAndAuthFailIsolationAndTaskTokens(t *testing.T) {
 		t.Fatalf("expected active ephemeral token to authenticate, got ok=%v p=%+v", ok, p)
 	}
 	active = false
+	g.InvalidateTaskCache("tsk_valid123")
 	if _, ok := g.Authenticate(req); ok {
 		t.Fatal("ephemeral token must be rejected immediately after task leaves running")
+	}
+
+	// 4. HKDF domain separation, key rotation, proxied loopback rejection, strict rightmost XFF, and JSON redaction.
+	sigA := g.SignDomain(DomainArtifact, "artifact:art_1:9999999999", 0)
+	if g.VerifyDomain(DomainSession, "artifact:art_1:9999999999", sigA, 0) {
+		t.Fatal("HKDF domains must not share signing keys")
+	}
+	oldSecret := cfg.SigningSecret
+	cfg.SigningSecret = config.RandomHex(32)
+	cfg.PreviousSigningSecret = oldSecret
+	g.ReloadPolicy(&cfg)
+	if !g.VerifyDomain(DomainArtifact, "artifact:art_1:9999999999", sigA, 0) {
+		t.Fatal("rotation must accept signatures from PreviousSigningSecret")
+	}
+
+	proxiedLoop := httptest.NewRequest(http.MethodGet, "/mcp", nil)
+	proxiedLoop.RemoteAddr = "127.0.0.1:4321"
+	proxiedLoop.Host = "127.0.0.1:43100"
+	proxiedLoop.Header.Set("X-Forwarded-For", "1.2.3.4")
+	if g.CheckHost(proxiedLoop) {
+		t.Fatal("proxied request with Host=127.0.0.1 must be rejected on public deployment")
+	}
+
+	badXFF := httptest.NewRequest(http.MethodGet, "/", nil)
+	badXFF.RemoteAddr = "127.0.0.1:4321"
+	badXFF.Header.Set("X-Forwarded-For", "8.8.8.8, not-an-ip")
+	if got := g.ClientIP(badXFF); got != "127.0.0.1" {
+		t.Fatalf("malformed rightmost XFF must NOT walk left to spoofed IP, got %q", got)
+	}
+
+	rawAgy, recAgy, _ := config.GenerateToken(config.RoleAntigravity, "agy")
+	cfg.Tokens = []config.TokenRecord{recAgy}
+	cfg.RequireEphemeralTaskTokens = true
+	g.ReloadPolicy(&cfg)
+	staticAgyReq := httptest.NewRequest(http.MethodPost, "/mcp", nil)
+	staticAgyReq.Header.Set("Authorization", "Bearer "+rawAgy)
+	if _, ok := g.Authenticate(staticAgyReq); ok {
+		t.Fatal("static antigravity token must be rejected when RequireEphemeralTaskTokens=true")
+	}
+
+	if got := Redact(`{"csrfToken":"supersecret123"}`); got != `{[REDACTED]}` {
+		t.Fatalf("JSON csrfToken was not redacted: %q", got)
 	}
 }

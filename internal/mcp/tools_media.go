@@ -86,7 +86,7 @@ func (s *Server) toolGenerateImage(ctx context.Context, req *sdkmcp.CallToolRequ
 		return toolErr("invalid aspect_ratio format")
 	}
 	if in.Model != "" {
-		if _, err := agy.ValidateModel(in.Model, nil); err != nil {
+		if _, err := agy.ValidateModel(in.Model, s.cfgNow().AllowedModels); err != nil {
 			return toolErr(err.Error())
 		}
 	}

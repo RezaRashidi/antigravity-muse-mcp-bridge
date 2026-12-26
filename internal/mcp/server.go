@@ -1,15 +1,11 @@
 // Package mcp implements the Streamable HTTP MCP endpoint (POST /mcp) using the official
 // github.com/modelcontextprotocol/go-sdk/mcp server with protocol negotiation
-// (2025-11-25, 2025-06-18, 2025-03-26), principal-bound HMAC sessions, and RBAC.
+// (2025-11-25, 2025-06-18, 2025-03-26), principal-bound HKDF HMAC sessions, and RBAC.
 package mcp
 
 import (
 	"bytes"
 	"context"
-	"crypto/hmac"
-	"crypto/sha256"
-	"crypto/subtle"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"io"
@@ -17,6 +13,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	sdkmcp "github.com/modelcontextprotocol/go-sdk/mcp"
@@ -34,7 +31,10 @@ var allowedProtocolVersions = []string{
 	"2025-03-26",
 }
 
-const sessionTTL = 24 * time.Hour
+const (
+	sessionTTL        = 24 * time.Hour
+	maxConcurrentMCP  = 32 // Bounds peak buffered RAM (32 * 2 MiB <= 64 MiB)
+)
 
 type ctxKey int
 
@@ -56,13 +56,14 @@ func metaFromCtx(ctx context.Context) callMeta {
 
 // Server handles JSON-RPC 2.0 MCP requests over Streamable HTTP backed by the official MCP Go SDK.
 type Server struct {
-	cfg     *config.Config
+	cfgPtr  atomic.Pointer[config.Config]
 	store   *store.Store
 	guard   *auth.Guard
 	art     *artifacts.Manager
 	agy     *agy.Bridge
 	servers map[string]*sdkmcp.Server
 	handler http.Handler
+	reqSem  chan struct{}
 	bgMu    sync.RWMutex
 	closing bool
 	bgWG    sync.WaitGroup
@@ -79,16 +80,41 @@ type rpcErrorResp struct {
 	Error   *rpcError       `json:"error"`
 }
 
+// sessionHeaderWriter delays setting Mcp-Session-Id until the SDK writes a 2xx response.
+type sessionHeaderWriter struct {
+	http.ResponseWriter
+	sessionID string
+	wroteHdr  bool
+}
+
+func (w *sessionHeaderWriter) WriteHeader(code int) {
+	if !w.wroteHdr {
+		w.wroteHdr = true
+		if w.sessionID != "" && code >= 200 && code < 300 {
+			w.ResponseWriter.Header().Set("Mcp-Session-Id", w.sessionID)
+		}
+	}
+	w.ResponseWriter.WriteHeader(code)
+}
+
+func (w *sessionHeaderWriter) Write(p []byte) (int, error) {
+	if !w.wroteHdr {
+		w.WriteHeader(http.StatusOK)
+	}
+	return w.ResponseWriter.Write(p)
+}
+
 // NewServer constructs an MCP Streamable HTTP server with immutable per-role SDK server instances.
 func NewServer(cfg *config.Config, st *store.Store, guard *auth.Guard, art *artifacts.Manager, bridge *agy.Bridge) *Server {
 	s := &Server{
-		cfg:     cfg,
 		store:   st,
 		guard:   guard,
 		art:     art,
 		agy:     bridge,
 		servers: make(map[string]*sdkmcp.Server, 3),
+		reqSem:  make(chan struct{}, maxConcurrentMCP),
 	}
+	s.cfgPtr.Store(cfg)
 	for _, role := range []string{config.RoleMuse, config.RoleAntigravity, config.RoleAdmin} {
 		srv := sdkmcp.NewServer(&sdkmcp.Implementation{
 			Name:    "agy-muse-mcp",
@@ -112,6 +138,17 @@ func NewServer(cfg *config.Config, st *store.Store, guard *auth.Guard, art *arti
 		DisableLocalhostProtection: true,
 	})
 	return s
+}
+
+func (s *Server) cfgNow() *config.Config {
+	return s.cfgPtr.Load()
+}
+
+// UpdateConfig atomically swaps the live runtime configuration snapshot.
+func (s *Server) UpdateConfig(cfg *config.Config) {
+	if cfg != nil {
+		s.cfgPtr.Store(cfg)
+	}
 }
 
 func (s *Server) registerToolsForRole(srv *sdkmcp.Server, role string) {
@@ -192,10 +229,6 @@ func (s *Server) handleMCP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	ip := s.guard.ClientIP(r)
-	if !s.guard.AllowIPRate(ip, "mcp_ip", 120, 300) {
-		writeRPCErrorHTTP(w, http.StatusTooManyRequests, nil, -32002, "rate limit exceeded")
-		return
-	}
 	// Per Streamable HTTP spec: GET /mcp returns 405 when server does not offer SSE stream.
 	if r.Method == http.MethodGet {
 		w.Header().Set("Allow", "POST, DELETE")
@@ -204,7 +237,7 @@ func (s *Server) handleMCP(w http.ResponseWriter, r *http.Request) {
 	}
 	p, ok := s.guard.Authenticate(r)
 	if !ok {
-		if !s.guard.AllowAuthFailRate(ip, 15, 30) {
+		if !s.guard.AllowAuthFailRate(ip, 15, 30) || !s.guard.AllowIPRate(ip, "mcp_unauth_ip", 60, 120) {
 			writeRPCErrorHTTP(w, http.StatusTooManyRequests, nil, -32002, "too many authentication failures")
 			return
 		}
@@ -212,7 +245,7 @@ func (s *Server) handleMCP(w http.ResponseWriter, r *http.Request) {
 		writeRPCErrorHTTP(w, http.StatusUnauthorized, nil, -32001, "unauthorized")
 		return
 	}
-	if !s.guard.AllowRate(p.TokenID, "mcp_req", 60, 120) {
+	if !s.guard.AllowIPRate(ip, "mcp_ip", 240, 600) || !s.guard.AllowRate(p.TokenID, "mcp_req", 60, 120) {
 		writeRPCErrorHTTP(w, http.StatusTooManyRequests, nil, -32002, "rate limit exceeded")
 		return
 	}
@@ -243,6 +276,14 @@ func (s *Server) handleMCP(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Mcp-Session-Id", sid)
 	}
 
+	select {
+	case s.reqSem <- struct{}{}:
+		defer func() { <-s.reqSem }()
+	default:
+		writeRPCErrorHTTP(w, http.StatusServiceUnavailable, nil, -32002, "server busy")
+		return
+	}
+
 	raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 2<<20))
 	if err != nil {
 		var maxErr *http.MaxBytesError
@@ -250,7 +291,7 @@ func (s *Server) handleMCP(w http.ResponseWriter, r *http.Request) {
 			writeRPCErrorHTTP(w, http.StatusRequestEntityTooLarge, nil, -32600, "request body exceeds 2 MiB limit")
 			return
 		}
-		writeRPCErrorHTTP(w, http.StatusBadRequest, nil, -32700, "parse error: "+err.Error())
+		writeRPCErrorHTTP(w, http.StatusBadRequest, nil, -32700, "parse error: invalid request body")
 		return
 	}
 	var env struct {
@@ -258,30 +299,25 @@ func (s *Server) handleMCP(w http.ResponseWriter, r *http.Request) {
 		JSONRPC string          `json:"jsonrpc"`
 		Method  string          `json:"method"`
 	}
-	dec := json.NewDecoder(bytes.NewReader(raw))
-	if err := dec.Decode(&env); err != nil {
-		writeRPCErrorHTTP(w, http.StatusBadRequest, nil, -32700, "parse error: "+err.Error())
-		return
-	}
-	var extra any
-	if err := dec.Decode(&extra); err != io.EOF {
-		writeRPCErrorHTTP(w, http.StatusBadRequest, nil, -32700, "parse error: unexpected trailing data")
+	// Single-pass json.Unmarshal rejects both syntax errors and trailing non-whitespace tokens.
+	if err := json.Unmarshal(raw, &env); err != nil {
+		writeRPCErrorHTTP(w, http.StatusBadRequest, nil, -32700, "parse error: invalid JSON")
 		return
 	}
 	if env.JSONRPC != "" && env.JSONRPC != "2.0" {
 		writeRPCErrorHTTP(w, http.StatusBadRequest, env.ID, -32600, "jsonrpc must be 2.0")
 		return
 	}
+	pendingSID := ""
 	trimmedID := bytes.TrimSpace(env.ID)
 	if env.Method == "initialize" && len(trimmedID) > 0 && !bytes.Equal(trimmedID, []byte("null")) {
 		if !s.guard.AllowRate(p.TokenID, "mcp_init", 10, 10) {
 			writeRPCErrorHTTP(w, http.StatusTooManyRequests, env.ID, -32002, "initialize rate limit exceeded")
 			return
 		}
-		w.Header().Set("Mcp-Session-Id", s.createSession(p))
+		pendingSID = s.createSession(p)
 	}
 
-	// Ensure JSON-only MCP clients (which omit text/event-stream in Accept) work seamlessly with go-sdk.
 	r2 := r.Clone(context.WithValue(context.WithValue(r.Context(), ctxKeyPrincipal, p), ctxKeyClientIP, ip))
 	r2.Body = io.NopCloser(bytes.NewReader(raw))
 	r2.ContentLength = int64(len(raw))
@@ -293,22 +329,18 @@ func (s *Server) handleMCP(w http.ResponseWriter, r *http.Request) {
 		r2.Header.Set("Accept", "application/json, text/event-stream")
 	}
 	w.Header().Set("Cache-Control", "no-store")
+	if pendingSID != "" {
+		s.handler.ServeHTTP(&sessionHeaderWriter{ResponseWriter: w, sessionID: pendingSID}, r2)
+		return
+	}
 	s.handler.ServeHTTP(w, r2)
 }
 
-// createSession issues a stateless HMAC-SHA256 session ID bound to TokenID and SigningSecret
-// so client sessions survive service restarts without allowing cross-token hijacking.
 func (s *Server) createSession(p auth.Principal) string {
 	exp := strconv.FormatInt(time.Now().Add(sessionTTL).Unix(), 10)
 	nonce := config.RandomHex(6)
-	sig := s.signSession(p.TokenID, exp, nonce)
+	sig := s.guard.SignDomain(auth.DomainSession, "mcp-ses:"+p.TokenID+":"+exp+":"+nonce, 32)
 	return "ses_" + exp + "_" + nonce + "_" + sig
-}
-
-func (s *Server) signSession(tokenID, exp, nonce string) string {
-	mac := hmac.New(sha256.New, []byte(s.cfg.SigningSecret))
-	_, _ = mac.Write([]byte("mcp-ses:" + tokenID + ":" + exp + ":" + nonce))
-	return hex.EncodeToString(mac.Sum(nil))[:32]
 }
 
 func (s *Server) validateSession(sid, tokenID string) bool {
@@ -325,9 +357,7 @@ func (s *Server) validateSessionExp(sid, tokenID string) (int64, bool) {
 	if err != nil || time.Now().Unix() > expUnix {
 		return 0, false
 	}
-	want := []byte(s.signSession(tokenID, parts[1], parts[2]))
-	got := []byte(parts[3])
-	if len(want) != len(got) || subtle.ConstantTimeCompare(want, got) != 1 {
+	if !s.guard.VerifyDomain(auth.DomainSession, "mcp-ses:"+tokenID+":"+parts[1]+":"+parts[2], parts[3], 32) {
 		return 0, false
 	}
 	if s.store.IsSessionRevoked(sid) {
@@ -365,7 +395,7 @@ func toolOK(payload any) (*sdkmcp.CallToolResult, error) {
 }
 
 func toolErr(msg string) (*sdkmcp.CallToolResult, error) {
-	raw, _ := json.Marshal(map[string]any{"error": msg})
+	raw, _ := json.Marshal(map[string]any{"error": auth.Redact(msg)})
 	return &sdkmcp.CallToolResult{
 		Content: []sdkmcp.Content{&sdkmcp.TextContent{Text: string(raw)}},
 		IsError: true,

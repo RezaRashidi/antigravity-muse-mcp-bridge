@@ -52,6 +52,9 @@ type Config struct {
 	DBPath                     string                   `json:"db_path"`
 	ArtifactDir                string                   `json:"artifact_dir"`
 	SigningSecret              string                   `json:"signing_secret"`
+	SigningKeyID               string                   `json:"signing_key_id,omitempty"`
+	PreviousSigningSecret      string                   `json:"previous_signing_secret,omitempty"`
+	PreviousSigningKeyID       string                   `json:"previous_signing_key_id,omitempty"`
 	Tokens                     []TokenRecord            `json:"tokens"`
 	AllowedProjects            map[string]ProjectTarget `json:"allowed_projects"`
 	DefaultProjectKey          string                   `json:"default_project_key"`
@@ -70,6 +73,7 @@ type Config struct {
 	MinFreeDiskBytes           int64                    `json:"min_free_disk_bytes,omitempty"`
 	DaemonURL                  string                   `json:"daemon_url"`
 	DaemonCAFile               string                   `json:"daemon_ca_file"`
+	LanguageServerCAFile       string                   `json:"language_server_ca_file,omitempty"`
 	DaemonMediaDir             string                   `json:"daemon_media_dir,omitempty"`
 	AntigravityHome            string                   `json:"antigravity_home"`
 	AllowedUploadDirs          []string                 `json:"allowed_upload_dirs,omitempty"`
@@ -104,7 +108,7 @@ func DefaultConfig() Config {
 
 // Load reads and normalizes a JSON config file.
 func Load(path string) (*Config, error) {
-	raw, err := os.ReadFile(path)
+	raw, err := os.ReadFile(path) // #nosec G304 -- explicit CLI config path
 	if err != nil {
 		return nil, fmt.Errorf("read config %s: %w", path, err)
 	}
@@ -117,7 +121,7 @@ func Load(path string) (*Config, error) {
 	// If the credential file exists, fail closed on read errors or empty content instead of silently falling back.
 	if credDir := strings.TrimSpace(os.Getenv("CREDENTIALS_DIRECTORY")); credDir != "" {
 		credPath := filepath.Join(credDir, "signing_secret")
-		secretBytes, sErr := os.ReadFile(credPath)
+		secretBytes, sErr := os.ReadFile(credPath) // #nosec G304 -- systemd CREDENTIALS_DIRECTORY/signing_secret
 		if sErr != nil {
 			if !errors.Is(sErr, os.ErrNotExist) {
 				return nil, fmt.Errorf("read credential signing_secret: %w", sErr)
@@ -262,7 +266,7 @@ func Save(path string, cfg *Config) error {
 	}
 	raw = append(raw, '\n')
 	tmp := path + ".tmp." + RandomHex(6)
-	f, err := os.OpenFile(tmp, os.O_CREATE|os.O_WRONLY|os.O_EXCL, 0o600)
+	f, err := os.OpenFile(tmp, os.O_CREATE|os.O_WRONLY|os.O_EXCL, 0o600) // #nosec G304 -- atomic temp file alongside config path
 	if err != nil {
 		return fmt.Errorf("create temp config: %w", err)
 	}
@@ -284,7 +288,7 @@ func Save(path string, cfg *Config) error {
 		_ = os.Remove(tmp)
 		return fmt.Errorf("rename config: %w", err)
 	}
-	if df, err := os.Open(dir); err == nil {
+	if df, err := os.Open(dir); err == nil { // #nosec G304 -- config parent directory fsync
 		_ = df.Sync()
 		_ = df.Close()
 	}
