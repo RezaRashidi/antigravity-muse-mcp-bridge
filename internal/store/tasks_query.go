@@ -140,7 +140,7 @@ func (s *Store) ListTasksSummaryScoped(actorRole, direction, status, kind string
 		result_artifact_ids_json, error_msg, created_at, updated_at
 		FROM tasks`
 	if len(conds) > 0 {
-		q += " WHERE " + strings.Join(conds, " AND ")
+		q += " WHERE " + strings.Join(conds, " AND ") // #nosec G202 -- conds are fixed parameterized SQL predicates
 	}
 	q += " ORDER BY created_at DESC LIMIT ?"
 	args = append(args, limit)
@@ -221,7 +221,7 @@ func (s *Store) listTasksInternal(eitherRole, toRole, fromRole, status, kind str
 	}
 	q := taskSelectSQL
 	if len(conds) > 0 {
-		q += " WHERE " + strings.Join(conds, " AND ")
+		q += " WHERE " + strings.Join(conds, " AND ") // #nosec G202 -- conds are fixed parameterized SQL predicates
 	}
 	if oldestFirst {
 		q += " ORDER BY created_at ASC LIMIT ?"
