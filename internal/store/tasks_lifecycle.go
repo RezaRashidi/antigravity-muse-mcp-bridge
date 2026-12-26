@@ -283,7 +283,7 @@ func (s *Store) DeliverResultFenced(taskID, actorRole string, expectedRunGen int
 	if isTerminalStatus(t.Status) {
 		return t, false, nil
 	}
-	if actorRole != config.RoleAdmin && t.Status != StatusRunning {
+	if actorRole != config.RoleAdmin && t.Status != StatusRunning && !(t.Status == StatusNeedsInput && !t.RequiresHumanApproval) {
 		return nil, false, ErrInvalidTransition
 	}
 	if status == StatusDone && len(artifactIDs) == 0 && !noArtifact && IsMediaKind(t.Kind) {

@@ -104,21 +104,16 @@ func (s *Server) toolCreateTask(ctx context.Context, req *sdkmcp.CallToolRequest
 	notifyMode := ""
 	notifyModeSet := in.NotifyOnComplete != nil
 	if toRole == config.RoleMuse {
-		if in.NotifyOnComplete == nil {
-			notifyMode = store.NotifyModeAuto
-		} else if *in.NotifyOnComplete {
+		if in.NotifyOnComplete != nil && *in.NotifyOnComplete {
 			notifyMode = store.NotifyModeAlways
 		} else {
 			notifyMode = store.NotifyModeNever
 		}
-		if notifyMode == store.NotifyModeAlways && len(cfg.AllowedProjects) == 0 && !cfg.AllowUnscopedWorkspace {
-			return toolErr("notify_on_complete=true requires allowed_projects or allow_unscoped_workspace on bridge")
-		}
-		if (notifyMode == store.NotifyModeAuto || notifyMode == store.NotifyModeAlways) && in.ProjectKey != "" {
+		if notifyMode == store.NotifyModeAlways {
 			if len(cfg.AllowedProjects) == 0 && !cfg.AllowUnscopedWorkspace {
-				return toolErr("no allowed_projects configured on bridge")
+				return toolErr("notify_on_complete=true requires allowed_projects or allow_unscoped_workspace on bridge")
 			}
-			if len(cfg.AllowedProjects) > 0 {
+			if in.ProjectKey != "" && len(cfg.AllowedProjects) > 0 {
 				if _, ok := cfg.AllowedProjects[in.ProjectKey]; !ok {
 					return toolErr(fmt.Sprintf("project_key %q is not allowlisted", in.ProjectKey))
 				}

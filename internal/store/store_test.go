@@ -155,6 +155,35 @@ func TestClaimExcludingAndAsyncAuditFlush(t *testing.T) {
 		t.Fatalf("non-owner probing media task must return ErrInvalidTransition without kind leak, got %v", err)
 	}
 
+	// Assigned worker CAN deliver a non-human-gated needs_input task directly (e.g. user answered in peer UI),
+	// while human-gated needs_input MUST remain locked with ErrHumanApprovalLocked.
+	tkDirect, _, err := st.CreateTask(CreateTaskInput{FromRole: config.RoleAntigravity, ToRole: config.RoleMuse, Kind: "research", Prompt: "direct deliver"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.ClaimNextQueuedTask(config.RoleMuse, "muse-worker", 180); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.RequestInput(tkDirect.ID, config.RoleMuse, "need clarification", false); err != nil {
+		t.Fatal(err)
+	}
+	if got, changed, err := st.DeliverResultFenced(tkDirect.ID, config.RoleMuse, 0, StatusDone, "resolved directly", nil, true, "", nil); err != nil || !changed || got.Status != StatusDone {
+		t.Fatalf("assigned worker must be able to deliver non-human needs_input directly, got status=%v changed=%v err=%v", got, changed, err)
+	}
+	tkHuman, _, err := st.CreateTask(CreateTaskInput{FromRole: config.RoleAntigravity, ToRole: config.RoleMuse, Kind: "research", Prompt: "human gated"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.ClaimNextQueuedTask(config.RoleMuse, "muse-worker", 180); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.RequestInput(tkHuman.ID, config.RoleMuse, "approve?", true); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := st.DeliverResultFenced(tkHuman.ID, config.RoleMuse, 0, StatusDone, "bypass", nil, true, "", nil); err != ErrHumanApprovalLocked {
+		t.Fatalf("human-gated needs_input must still return ErrHumanApprovalLocked, got %v", err)
+	}
+
 	// Overdue deadline_at queued task is automatically expired to StatusFailed on claim.
 	tOverdue, _, err := st.CreateTask(CreateTaskInput{FromRole: config.RoleAntigravity, ToRole: config.RoleMuse, Kind: "research", DeadlineAt: "2020-01-01T00:00:00Z", Prompt: "expired"})
 	if err != nil {

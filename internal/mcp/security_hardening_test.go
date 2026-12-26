@@ -987,4 +987,26 @@ func TestRound2SecurityAndReliabilityFixes(t *testing.T) {
 	if _, isErr := decodeToolResult(t, badOrig); !isErr {
 		t.Fatal("invalid origin_conversation_id with path traversal must be rejected")
 	}
+
+	// 15. notify_on_complete defaults to false (never) when omitted and becomes always only when explicitly true.
+	_, defNotif := h.callMCP(t, h.agyToken, "", "", map[string]any{
+		"jsonrpc": "2.0", "id": 237, "method": "tools/call",
+		"params": map[string]any{"name": "create_task", "arguments": map[string]any{
+			"kind": "research", "prompt": "default opt-in check",
+		}},
+	})
+	defObj, isErr := decodeToolResult(t, defNotif)
+	if isErr || defObj["notify_mode"] != store.NotifyModeNever {
+		t.Fatalf("omitted notify_on_complete must default to never, got isErr=%v resp=%v", isErr, defObj)
+	}
+	_, onNotif := h.callMCP(t, h.agyToken, "", "", map[string]any{
+		"jsonrpc": "2.0", "id": 238, "method": "tools/call",
+		"params": map[string]any{"name": "create_task", "arguments": map[string]any{
+			"kind": "research", "prompt": "explicit notify check", "notify_on_complete": true,
+		}},
+	})
+	onObj, isErr := decodeToolResult(t, onNotif)
+	if isErr || onObj["notify_mode"] != store.NotifyModeAlways {
+		t.Fatalf("explicit notify_on_complete=true must set always, got isErr=%v resp=%v", isErr, onObj)
+	}
 }
